@@ -1,0 +1,39 @@
+//! Pure-Fero TrueType (`.ttf`), OpenType/CFF (`.otf`), and TrueType Collection (`.ttc`)
+//! font parser, analytic anti-aliased & SDF rasterizer, system font discovery, and text layout.
+//!
+//! Zero third-party C dependencies (no FreeType or HarfBuzz required) and completely decoupled
+//! from GPU backends so it works identically for GPU text rendering (`text` crate), CPU software
+//! blitting (`image` crate), and headless servers.
+//!
+//! # Quick Start
+//!
+//! ```fero
+//! use font::{Bounds, Outline, OutlineCommand};
+//!
+//! let mut outline = Outline::empty();
+//! outline.commands.push(OutlineCommand::MoveTo(0.0, 0.0));
+//! outline.commands.push(OutlineCommand::LineTo(100.0, 0.0));
+//! outline.commands.push(OutlineCommand::LineTo(50.0, 100.0));
+//! outline.commands.push(OutlineCommand::Close);
+//! outline.recompute_bounds();
+//! assert_eq!(outline.bounds, Bounds::new(0.0, 0.0, 100.0, 100.0));
+//! ```
+
+#![deny(missing_docs)]
+
+mod error;
+mod layout;
+mod outline;
+mod parser;
+mod raster;
+mod system;
+
+pub use error::{FontError, FontResult};
+pub use layout::{
+    CursorPosition, FontCollection, FontId, LayoutLine, LayoutOptions, PositionedGlyph,
+    SelectionRect, TextAlign, TextLayout, TextStyle, WrapMode,
+};
+pub use outline::{Bounds, Outline, OutlineCommand, Segment};
+pub use parser::{Font, FontMetadata, GlyphId, LineMetrics, collection_count};
+pub use raster::{GlyphMetrics, RasterizedGlyph, rasterize_glyph, rasterize_sdf};
+pub use system::{SystemFontInfo, SystemFonts};

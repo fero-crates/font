@@ -1,0 +1,47 @@
+//! Error types returned by font parsing, rasterization, and discovery APIs.
+
+use std::fmt;
+
+/// Result alias using [`FontError`].
+pub type FontResult<T> = Result<T, FontError>;
+
+/// Errors produced when loading, parsing, or rasterizing fonts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FontError {
+    /// Input bytes are truncated or do not contain a valid SFNT/TTC header.
+    InvalidFormat(String),
+    /// A required TrueType/OpenType table (such as `head`, `hhea`, `maxp`, or `cmap`) is missing.
+    MissingTable(&'static str),
+    /// The font uses an unsupported subtable or outline format.
+    UnsupportedFormat(String),
+    /// Requested font index in a `.ttc` collection is out of range.
+    IndexOutOfBounds {
+        /// Requested face index.
+        index: u32,
+        /// Total number of faces in the collection.
+        count: u32,
+    },
+    /// Failed to read a font file from disk.
+    Io(String),
+    /// No matching system font was found.
+    FontNotFound(String),
+}
+
+impl fmt::Display for FontError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            FontError::InvalidFormat(msg) => write!(f, "invalid font format: {}", msg),
+            FontError::MissingTable(tag) => write!(f, "missing required font table '{}'", tag),
+            FontError::UnsupportedFormat(msg) => write!(f, "unsupported font format: {}", msg),
+            FontError::IndexOutOfBounds { index, count } => {
+                write!(
+                f,
+                "font collection index {} out of bounds (count = {})",
+                index, count
+            )
+            }
+            FontError::Io(msg) => write!(f, "font I/O error: {}", msg),
+            FontError::FontNotFound(msg) => write!(f, "font not found: {}", msg),
+        }
+    }
+}

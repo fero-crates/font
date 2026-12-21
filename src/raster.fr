@@ -1,0 +1,371 @@
+//! Analytic anti-aliased glyph coverage rasterizer and Signed Distance Field (SDF) generator.
+
+use crate::{
+    outline::{Bounds, Segment},
+    parser::{Font, GlyphId},
+};
+
+/// Pixel metrics describing a rasterized glyph bitmap relative to the pen baseline origin `(0, 0)`.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct GlyphMetrics {
+    /// Horizontal pixel offset from the pen X position to the left edge of the bitmap.
+    pub xmin: i32,
+    /// Vertical pixel offset from the baseline (Y-up) to the bottom edge of the bitmap.
+    pub ymin: i32,
+    /// Bitmap width in pixels.
+    pub width: u32,
+    /// Bitmap height in pixels.
+    pub height: u32,
+    /// Horizontal pen advance in pixels.
+    pub advance_width: f32,
+    /// Exact fractional bounds in Y-up pixel space.
+    pub bounds: Bounds,
+}
+
+/// A rasterized 8-bit grayscale glyph (either anti-aliased alpha coverage or an 8-bit SDF).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RasterizedGlyph {
+    /// Placement and advance metrics.
+    pub metrics: GlyphMetrics,
+    /// Row-major `width * height` 8-bit coverage (or SDF) values, top row first.
+    pub bitmap: Vec<u8>,
+}
+
+/// Rasterizes `glyph` at `px_size` using exact analytic scanline area coverage.
+///
+/// `subpixel_x` shifts the glyph horizontally by a fractional pixel in `[0.0, 1.0)` (useful for
+/// crisp 1/4-pixel subpixel positioning in high-density UI text).
+pub fn rasterize_glyph(
+    font: &Font,
+    glyph: GlyphId,
+    px_size: f32,
+    subpixel_x: f32,
+) -> RasterizedGlyph {
+    let advance_width = font.advance_width(glyph, px_size);
+    if px_size <= 0.0 {
+        return RasterizedGlyph {
+            metrics: GlyphMetrics {
+                advance_width,
+                ..GlyphMetrics::default()
+            },
+            bitmap: Vec::new(),
+        };
+    }
+
+    let outline = font.glyph_outline(glyph);
+    if outline.is_empty() || outline.bounds.is_empty() {
+        return RasterizedGlyph {
+            metrics: GlyphMetrics {
+                advance_width,
+                ..GlyphMetrics::default()
+            },
+            bitmap: Vec::new(),
+        };
+    }
+
+    let scale = font.scale_factor(px_size);
+    let fx_min = outline.bounds.xmin * scale + subpixel_x;
+    let fy_min = outline.bounds.ymin * scale;
+    let fx_max = outline.bounds.xmax * scale + subpixel_x;
+    let fy_max = outline.bounds.ymax * scale;
+
+    let xmin = fx_min.floor() as i32;
+    let ymin = fy_min.floor() as i32;
+    let xmax = fx_max.ceil() as i32;
+    let ymax = fy_max.ceil() as i32;
+    let width = (xmax - xmin).max(0) as u32;
+    let height = (ymax - ymin).max(0) as u32;
+
+    if width == 0 || height == 0 {
+        return RasterizedGlyph {
+            metrics: GlyphMetrics {
+                xmin,
+                ymin,
+                width: 0,
+                height: 0,
+                advance_width,
+                bounds: Bounds::new(fx_min, fy_min, fx_max, fy_max),
+            },
+            bitmap: Vec::new(),
+        };
+    }
+
+    // Map Y-up font coordinates into bitmap pixel space (0..width, 0..height, Y-down):
+    // bx = x * scale + subpixel_x - xmin
+    // by = ymax - y * scale
+    let segs = outline.flatten_y_down(scale, subpixel_x - (xmin as f32), ymax as f32, 0.12);
+    let bitmap = rasterize_segments_analytic(&segs, width as usize, height as usize);
+
+    RasterizedGlyph {
+        metrics: GlyphMetrics {
+            xmin,
+            ymin,
+            width,
+            height,
+            advance_width,
+            bounds: Bounds::new(fx_min, fy_min, fx_max, fy_max),
+        },
+        bitmap,
+    }
+}
+
+/// Rasterizes `glyph` at `px_size` as an 8-bit Signed Distance Field (SDF).
+///
+/// `spread` specifies the padding in pixels around the glyph where the signed distance ramps
+/// smoothly from `0` (outside by `>= spread`) through `128` (exact contour edge) to `255`
+/// (inside by `>= spread`).
+pub fn rasterize_sdf(font: &Font, glyph: GlyphId, px_size: f32, spread: u32) -> RasterizedGlyph {
+    let advance_width = font.advance_width(glyph, px_size);
+    let pad = spread.max(2) as i32;
+    if px_size <= 0.0 {
+        return RasterizedGlyph {
+            metrics: GlyphMetrics {
+                advance_width,
+                ..GlyphMetrics::default()
+            },
+            bitmap: Vec::new(),
+        };
+    }
+
+    let outline = font.glyph_outline(glyph);
+    if outline.is_empty() || outline.bounds.is_empty() {
+        return RasterizedGlyph {
+            metrics: GlyphMetrics {
+                advance_width,
+                ..GlyphMetrics::default()
+            },
+            bitmap: Vec::new(),
+        };
+    }
+
+    let scale = font.scale_factor(px_size);
+    let fx_min = outline.bounds.xmin * scale;
+    let fy_min = outline.bounds.ymin * scale;
+    let fx_max = outline.bounds.xmax * scale;
+    let fy_max = outline.bounds.ymax * scale;
+
+    let xmin = fx_min.floor() as i32 - pad;
+    let ymin = fy_min.floor() as i32 - pad;
+    let xmax = fx_max.ceil() as i32 + pad;
+    let ymax = fy_max.ceil() as i32 + pad;
+    let width = (xmax - xmin).max(0) as u32;
+    let height = (ymax - ymin).max(0) as u32;
+
+    if width == 0 || height == 0 {
+        return RasterizedGlyph {
+            metrics: GlyphMetrics {
+                xmin,
+                ymin,
+                width: 0,
+                height: 0,
+                advance_width,
+                bounds: Bounds::new(fx_min, fy_min, fx_max, fy_max),
+            },
+            bitmap: Vec::new(),
+        };
+    }
+
+    let segs = outline.flatten_y_down(scale, -(xmin as f32), ymax as f32, 0.15);
+    let w = width as usize;
+    let h = height as usize;
+    let inv_spread = 1.0 / (pad as f32);
+    let mut bitmap = vec![0u8; w * h];
+
+    for py in 0..h {
+        let cy = (py as f32) + 0.5;
+        for px in 0..w {
+            let cx = (px as f32) + 0.5;
+            let mut min_d2 = f32::INFINITY;
+            let mut winding: i32 = 0;
+
+            for s in segs.iter() {
+                let d2 = point_to_segment_dist_sq(cx, cy, *s);
+                if d2 < min_d2 {
+                    min_d2 = d2;
+                }
+                // Non-zero winding rule via horizontal ray to +infinity
+                if s.y0 <= cy {
+                    if s.y1 > cy && cross_2d(s.x1 - s.x0, s.y1 - s.y0, cx - s.x0, cy - s.y0) > 0.0 {
+                        winding += 1;
+                    }
+                } else if s.y1 <= cy
+                    && cross_2d(s.x1 - s.x0, s.y1 - s.y0, cx - s.x0, cy - s.y0) < 0.0
+                {
+                    winding -= 1;
+                }
+            }
+
+            let dist = min_d2.sqrt();
+            let signed = if winding != 0 { dist } else { -dist };
+            let norm = (0.5 + 0.5 * signed * inv_spread).clamp(0.0, 1.0);
+            bitmap[py * w + px] = (norm * 255.0 + 0.5) as u8;
+        }
+    }
+
+    RasterizedGlyph {
+        metrics: GlyphMetrics {
+            xmin,
+            ymin,
+            width,
+            height,
+            advance_width,
+            bounds: Bounds::new(fx_min, fy_min, fx_max, fy_max),
+        },
+        bitmap,
+    }
+}
+
+/// Exact analytic scanline coverage rasterizer (non-zero winding rule).
+///
+/// Accumulates signed trapezoid areas (`area`) and right-edge winding deltas (`cover`) across
+/// every crossed pixel cell, then integrates left-to-right per scanline.
+fn rasterize_segments_analytic(segs: &[Segment], width: usize, height: usize) -> Vec<u8> {
+    // Store (area, cover) interleaved in flat buffers; +1 sentinel column avoids bounds checks.
+    let stride = width + 1;
+    let mut accum = vec![0.0f32; stride * height];
+
+    for seg in segs.iter() {
+        let mut x0 = seg.x0;
+        let mut y0 = seg.y0;
+        let mut x1 = seg.x1;
+        let mut y1 = seg.y1;
+        let dir = if y1 > y0 {
+            1.0f32
+        } else if y1 < y0 {
+            std::mem::swap(&mut x0, &mut x1);
+            std::mem::swap(&mut y0, &mut y1);
+            -1.0f32
+        } else {
+            continue;
+        };
+
+        // Clip vertically to [0, height]
+        let h_f = height as f32;
+        if y1 <= 0.0 || y0 >= h_f {
+            continue;
+        }
+        let dx_dy = (x1 - x0) / (y1 - y0);
+        if y0 < 0.0 {
+            x0 += (0.0 - y0) * dx_dy;
+            y0 = 0.0;
+        }
+        if y1 > h_f {
+            x1 += (h_f - y1) * dx_dy;
+            y1 = h_f;
+        }
+
+        let row_start = (y0.floor() as isize).clamp(0, (height as isize) - 1) as usize;
+        let row_end = ((y1 - 1e-6).floor() as isize).clamp(0, (height as isize) - 1) as usize;
+
+        for row in row_start..=row_end {
+            let ry0 = (row as f32).max(y0);
+            let ry1 = ((row + 1) as f32).min(y1);
+            let dy = ry1 - ry0;
+            if dy <= 1e-7 {
+                continue;
+            }
+            let rx0 = x0 + (ry0 - y0) * dx_dy;
+            let rx1 = x0 + (ry1 - y0) * dx_dy;
+            let signed_dy = dy * dir;
+            let row_off = row * stride;
+
+            accumulate_scanline_segment(
+                &mut accum[row_off..row_off + stride],
+                width,
+                rx0,
+                rx1,
+                signed_dy,
+            );
+        }
+    }
+
+    let mut out = vec![0u8; width * height];
+    for row in 0..height {
+        let mut acc = 0.0f32;
+        let src_off = row * stride;
+        let dst_off = row * width;
+        for col in 0..width {
+            acc += accum[src_off + col];
+            let cov = acc.abs().min(1.0);
+            out[dst_off + col] = (cov * 255.0 + 0.5) as u8;
+        }
+    }
+    out
+}
+
+fn accumulate_scanline_segment(row: &mut [f32], width: usize, rx0: f32, rx1: f32, signed_dy: f32) {
+    let min_x = rx0.min(rx1);
+    let max_x = rx0.max(rx1);
+    let w_f = width as f32;
+
+    if max_x <= 0.0 {
+        row[0] += signed_dy;
+        return;
+    }
+    if min_x >= w_f {
+        return;
+    }
+
+    let c0 = (min_x.floor() as isize).max(0) as usize;
+    let c1 = ((max_x - 1e-6).floor() as isize).clamp(0, (width as isize) - 1) as usize;
+
+    if c0 == c1 && min_x >= 0.0 && max_x <= w_f {
+        // Segment stays within a single pixel cell [c0, c0+1]
+        let mid_x = 0.5 * (rx0 + rx1) - (c0 as f32);
+        let a = (1.0 - mid_x) * signed_dy;
+        row[c0] += a;
+        row[c0 + 1] += signed_dy - a;
+        return;
+    }
+
+    // Walk across multiple columns analytically
+    let span_x = max_x - min_x;
+    if span_x <= 1e-6 {
+        let col = (min_x.floor() as isize).clamp(0, (width as isize) - 1) as usize;
+        let fx = (min_x - (col as f32)).clamp(0.0, 1.0);
+        let a = (1.0 - fx) * signed_dy;
+        row[col] += a;
+        row[col + 1] += signed_dy - a;
+        return;
+    }
+
+    let inv_span = 1.0 / span_x;
+    if min_x < 0.0 {
+        // Portion strictly left of x = 0 adds full coverage starting at column 0
+        let frac = (0.0 - min_x) * inv_span;
+        row[0] += signed_dy * frac;
+    }
+    for col in c0..=c1 {
+        let x_left = (col as f32).max(min_x);
+        let x_right = ((col + 1) as f32).min(max_x);
+        if x_right <= x_left {
+            continue;
+        }
+        let sub_dy = signed_dy * ((x_right - x_left) * inv_span);
+        let mid = 0.5 * (x_left + x_right) - (col as f32);
+        let a = (1.0 - mid) * sub_dy;
+        row[col] += a;
+        row[col + 1] += sub_dy - a;
+    }
+}
+
+fn cross_2d(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    ax * by - ay * bx
+}
+
+fn point_to_segment_dist_sq(px: f32, py: f32, s: Segment) -> f32 {
+    let dx = s.x1 - s.x0;
+    let dy = s.y1 - s.y0;
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 1e-10 {
+        let ex = px - s.x0;
+        let ey = py - s.y0;
+        return ex * ex + ey * ey;
+    }
+    let t = (((px - s.x0) * dx + (py - s.y0) * dy) / len2).clamp(0.0, 1.0);
+    let qx = s.x0 + t * dx;
+    let qy = s.y0 + t * dy;
+    let ex = px - qx;
+    let ey = py - qy;
+    ex * ex + ey * ey
+}

@@ -1,0 +1,461 @@
+//! Integration tests for the `font` crate (synthetic TTF/OTF/TTC, rasterizer, SDF, layout, system
+//! fonts).
+
+use font::{
+    Font, FontCollection, FontError, GlyphId, LayoutOptions, OutlineCommand, SystemFonts,
+    TextAlign, TextLayout, TextStyle, WrapMode, collection_count, rasterize_glyph, rasterize_sdf,
+};
+
+fn push_u16(buf: &mut Vec<u8>, v: u16) {
+    buf.push((v >> 8) as u8);
+    buf.push((v & 0xff) as u8);
+}
+
+fn push_i16(buf: &mut Vec<u8>, v: i16) {
+    push_u16(buf, v as u16);
+}
+
+fn push_u32(buf: &mut Vec<u8>, v: u32) {
+    buf.push((v >> 24) as u8);
+    buf.push(((v >> 16) & 0xff) as u8);
+    buf.push(((v >> 8) & 0xff) as u8);
+    buf.push((v & 0xff) as u8);
+}
+
+/// Builds a simple TrueType glyph contour from `(x, y, on_curve)` points.
+fn build_simple_glyph(pts: &[(i16, i16, bool)]) -> Vec<u8> {
+    let mut xmin = i16::MAX;
+    let mut ymin = i16::MAX;
+    let mut xmax = i16::MIN;
+    let mut ymax = i16::MIN;
+    for &(x, y, _) in pts.iter() {
+        xmin = xmin.min(x);
+        ymin = ymin.min(y);
+        xmax = xmax.max(x);
+        ymax = ymax.max(y);
+    }
+    let mut g = Vec::new();
+    push_i16(&mut g, 1); // 1 contour
+    push_i16(&mut g, xmin);
+    push_i16(&mut g, ymin);
+    push_i16(&mut g, xmax);
+    push_i16(&mut g, ymax);
+    push_u16(&mut g, (pts.len() - 1) as u16); // endPtsOfContours
+    push_u16(&mut g, 0); // instructionLength
+    for &(_, _, on) in pts.iter() {
+        g.push(if on { 0x01 } else { 0x00 }); // 16-bit delta x & y
+    }
+    let mut prev_x = 0i16;
+    for &(x, _, _) in pts.iter() {
+        push_i16(&mut g, x - prev_x);
+        prev_x = x;
+    }
+    let mut prev_y = 0i16;
+    for &(_, y, _) in pts.iter() {
+        push_i16(&mut g, y - prev_y);
+        prev_y = y;
+    }
+    while (g.len() & 3) != 0 {
+        g.push(0);
+    }
+    g
+}
+
+/// Builds a compound glyph referencing `comp_gid` shifted by `(dx, dy)`.
+fn build_compound_glyph(comp_gid: u16, dx: i16, dy: i16) -> Vec<u8> {
+    let mut g = Vec::new();
+    push_i16(&mut g, -1); // compound
+    push_i16(&mut g, dx);
+    push_i16(&mut g, dy);
+    push_i16(&mut g, 700 + dx);
+    push_i16(&mut g, 700 + dy);
+    push_u16(&mut g, 0x0001 | 0x0002); // ARGS_ARE_WORDS | ARGS_ARE_XY_VALUES
+    push_u16(&mut g, comp_gid);
+    push_i16(&mut g, dx);
+    push_i16(&mut g, dy);
+    while (g.len() & 3) != 0 {
+        g.push(0);
+    }
+    g
+}
+
+/// Assembles a spec-compliant synthetic TrueType font binary with:
+/// - Glyph 0: `.notdef`
+/// - Glyph 1: `' '` (space, empty outline, advance 300)
+/// - Glyph 2: `'A'` (solid 600x700 rectangle, advance 700)
+/// - Glyph 3: `'O'` (curved diamond/circle via quadratic Beziers, advance 700)
+/// - Glyph 4: `'V'` (triangle, advance 700; kern('A', 'V') = -100)
+/// - Glyph 5: `'B'` (compound glyph shifting `'A'` by `(50, 0)`, advance 750)
+/// - Optional CJK glyph 6: `'中'` (`U+4E2D`, square, advance 1000) when `include_cjk == true`
+fn build_synthetic_ttf(family: &str, include_cjk: bool) -> Vec<u8> {
+    let mut glyf = Vec::new();
+    let mut loca_offs: Vec<u32> = Vec::new();
+
+    // Glyph 0: .notdef (empty)
+    loca_offs.push(glyf.len() as u32);
+    // Glyph 1: space (empty)
+    loca_offs.push(glyf.len() as u32);
+    // Glyph 2: 'A' solid box [50..650] x [0..700]
+    loca_offs.push(glyf.len() as u32);
+    glyf.extend_from_slice(&build_simple_glyph(&[
+        (50, 0, true),
+        (650, 0, true),
+        (650, 700, true),
+        (50, 700, true),
+    ]));
+    // Glyph 3: 'O' quadratic Bezier curved shape
+    loca_offs.push(glyf.len() as u32);
+    glyf.extend_from_slice(&build_simple_glyph(&[
+        (350, 0, true),
+        (650, 0, false),
+        (650, 350, true),
+        (650, 700, false),
+        (350, 700, true),
+        (50, 700, false),
+        (50, 350, true),
+        (50, 0, false),
+    ]));
+    // Glyph 4: 'V' triangle
+    loca_offs.push(glyf.len() as u32);
+    glyf.extend_from_slice(&build_simple_glyph(&[
+        (50, 700, true),
+        (650, 700, true),
+        (350, 0, true),
+    ]));
+    // Glyph 5: 'B' compound glyph shifting glyph 2 by (+50, 0)
+    loca_offs.push(glyf.len() as u32);
+    glyf.extend_from_slice(&build_compound_glyph(2, 50, 0));
+
+    if include_cjk {
+        // Glyph 6: '中' (U+4E2D)
+        loca_offs.push(glyf.len() as u32);
+        glyf.extend_from_slice(&build_simple_glyph(&[
+            (100, 0, true),
+            (900, 0, true),
+            (900, 800, true),
+            (100, 800, true),
+        ]));
+    }
+    loca_offs.push(glyf.len() as u32);
+    let num_glyphs = (loca_offs.len() - 1) as u16;
+
+    // head (54 bytes)
+    let mut head = vec![0u8; 54];
+    head[18] = (1000u16 >> 8) as u8;
+    head[19] = (1000u16 & 0xff) as u8; // unitsPerEm = 1000
+    // bbox: (0, -200, 1000, 800)
+    head[38] = ((-200i16) >> 8) as u8;
+    head[39] = ((-200i16) & 0xff) as u8;
+    head[40] = (1000u16 >> 8) as u8;
+    head[41] = (1000u16 & 0xff) as u8;
+    head[42] = (800u16 >> 8) as u8;
+    head[43] = (800u16 & 0xff) as u8;
+    head[51] = 1; // indexToLocFormat = 1 (long 32-bit offsets)
+
+    // hhea (36 bytes)
+    let mut hhea = vec![0u8; 36];
+    hhea[4] = (800u16 >> 8) as u8;
+    hhea[5] = (800u16 & 0xff) as u8; // ascender = 800
+    hhea[6] = ((-200i16) >> 8) as u8;
+    hhea[7] = ((-200i16) & 0xff) as u8; // descender = -200
+    hhea[8] = 0;
+    hhea[9] = 100; // lineGap = 100
+    hhea[34] = (num_glyphs >> 8) as u8;
+    hhea[35] = (num_glyphs & 0xff) as u8;
+
+    // maxp (6 bytes)
+    let mut maxp = Vec::new();
+    push_u32(&mut maxp, 0x00010000);
+    push_u16(&mut maxp, num_glyphs);
+
+    // hmtx
+    let advances: &[u16] = if include_cjk {
+        &[500, 300, 700, 700, 700, 750, 1000]
+    } else {
+        &[500, 300, 700, 700, 700, 750]
+    };
+    let mut hmtx = Vec::new();
+    for &adv in advances.iter() {
+        push_u16(&mut hmtx, adv);
+        push_i16(&mut hmtx, 50);
+    }
+
+    // loca (32-bit)
+    let mut loca = Vec::new();
+    for &off in loca_offs.iter() {
+        push_u32(&mut loca, off);
+    }
+
+    // cmap format 12 (Unicode full)
+    let mut groups: Vec<(u32, u32, u32)> = vec![
+        (b' ' as u32, b' ' as u32, 1),
+        (b'A' as u32, b'A' as u32, 2),
+        (b'B' as u32, b'B' as u32, 5),
+        (b'O' as u32, b'O' as u32, 3),
+        (b'V' as u32, b'V' as u32, 4),
+    ];
+    if include_cjk {
+        groups.push((0x4E2D, 0x4E2D, 6));
+    }
+    let mut cmap = Vec::new();
+    push_u16(&mut cmap, 0); // version
+    push_u16(&mut cmap, 1); // numTables
+    push_u16(&mut cmap, 3); // platform Windows
+    push_u16(&mut cmap, 10); // encoding UCS-4
+    push_u32(&mut cmap, 12); // subtable offset
+    // Format 12 subtable
+    push_u16(&mut cmap, 12);
+    push_u16(&mut cmap, 0);
+    push_u32(&mut cmap, (16 + groups.len() * 12) as u32);
+    push_u32(&mut cmap, 0);
+    push_u32(&mut cmap, groups.len() as u32);
+    for &(s, e, g) in groups.iter() {
+        push_u32(&mut cmap, s);
+        push_u32(&mut cmap, e);
+        push_u32(&mut cmap, g);
+    }
+
+    // kern (format 0): ('A'=2, 'V'=4) => -100
+    let mut kern = Vec::new();
+    push_u16(&mut kern, 0); // version
+    push_u16(&mut kern, 1); // nTables
+    push_u16(&mut kern, 0); // sub version
+    push_u16(&mut kern, 20); // sub length
+    push_u16(&mut kern, 0x0001); // format 0, horizontal
+    push_u16(&mut kern, 1); // nPairs
+    push_u16(&mut kern, 6);
+    push_u16(&mut kern, 0);
+    push_u16(&mut kern, 0);
+    push_u16(&mut kern, 2); // left = 'A'
+    push_u16(&mut kern, 4); // right = 'V'
+    push_i16(&mut kern, -100);
+
+    // name (UTF-16BE Windows family name)
+    let mut name_str = Vec::new();
+    for u in family.encode_utf16() {
+        push_u16(&mut name_str, u);
+    }
+    let mut name = Vec::new();
+    push_u16(&mut name, 0); // format
+    push_u16(&mut name, 1); // count
+    push_u16(&mut name, 18); // stringOffset
+    push_u16(&mut name, 3); // platform Windows
+    push_u16(&mut name, 1); // encoding BMP
+    push_u16(&mut name, 0x0409); // en-US
+    push_u16(&mut name, 1); // nameID = Family
+    push_u16(&mut name, name_str.len() as u16);
+    push_u16(&mut name, 0);
+    name.extend_from_slice(&name_str);
+
+    let all_tables: Vec<(&[u8], Vec<u8>)> = vec![
+        (b"cmap", cmap),
+        (b"glyf", glyf),
+        (b"head", head),
+        (b"hhea", hhea),
+        (b"hmtx", hmtx),
+        (b"kern", kern),
+        (b"loca", loca),
+        (b"maxp", maxp),
+        (b"name", name),
+    ];
+
+    let num_tables = all_tables.len() as u16;
+    let mut out = Vec::new();
+    push_u32(&mut out, 0x00010000); // TrueType magic
+    push_u16(&mut out, num_tables);
+    push_u16(&mut out, 128);
+    push_u16(&mut out, 3);
+    push_u16(&mut out, 16);
+
+    let mut data_offset = 12 + (all_tables.len() * 16);
+    let mut padded_tables = Vec::new();
+    for (tag, mut bytes) in all_tables {
+        let len = bytes.len();
+        while (bytes.len() & 3) != 0 {
+            bytes.push(0);
+        }
+        out.extend_from_slice(tag);
+        push_u32(&mut out, 0); // checksum
+        push_u32(&mut out, data_offset as u32);
+        push_u32(&mut out, len as u32);
+        data_offset += bytes.len();
+        padded_tables.push(bytes);
+    }
+    for bytes in padded_tables {
+        out.extend_from_slice(&bytes);
+    }
+    out
+}
+
+#[test]
+fn parse_ttf_metrics_outlines_compound_and_kerning() {
+    let bytes = build_synthetic_ttf("FeroTestSans", false);
+    assert_eq!(collection_count(&bytes).unwrap(), 1);
+    let font = Font::from_bytes(bytes).unwrap();
+
+    assert_eq!(font.units_per_em(), 1000);
+    assert_eq!(font.glyph_count(), 6);
+    assert_eq!(font.metadata().family, "FeroTestSans");
+
+    let g_a = font.lookup_glyph('A');
+    let g_o = font.lookup_glyph('O');
+    let g_v = font.lookup_glyph('V');
+    let g_b = font.lookup_glyph('B');
+    assert_eq!(g_a, GlyphId(2));
+    assert_eq!(g_o, GlyphId(3));
+    assert_eq!(g_v, GlyphId(4));
+    assert_eq!(g_b, GlyphId(5));
+    assert_eq!(font.try_lookup_glyph('中'), None);
+
+    // Line metrics at 20px
+    let lm = font.horizontal_line_metrics(20.0);
+    assert!((lm.ascent - 16.0).abs() < 1e-4);
+    assert!((lm.descent + 4.0).abs() < 1e-4);
+    assert!((lm.line_gap - 2.0).abs() < 1e-4);
+    assert!((lm.new_line_size - 22.0).abs() < 1e-4);
+
+    // Kerning between A and V at 20px: -100 * (20/1000) = -2.0px
+    assert!((font.horizontal_kern(g_a, g_v, 20.0) + 2.0).abs() < 1e-4);
+    assert_eq!(font.horizontal_kern(g_v, g_a, 20.0), 0.0);
+
+    // Quadratic curve outline for 'O'
+    let o_outline = font.glyph_outline(g_o);
+    assert!(o_outline
+        .commands
+        .iter()
+        .any(|c| matches!(c, OutlineCommand::QuadTo(_, _, _, _))));
+    assert!((o_outline.bounds.xmin - 50.0).abs() < 1e-3);
+    assert!((o_outline.bounds.xmax - 650.0).abs() < 1e-3);
+
+    // Compound glyph 'B' shifts 'A' by +50 in X -> [100..700]
+    let b_outline = font.glyph_outline(g_b);
+    assert!((b_outline.bounds.xmin - 100.0).abs() < 1e-3);
+    assert!((b_outline.bounds.xmax - 700.0).abs() < 1e-3);
+}
+
+#[test]
+fn analytic_rasterizer_coverage_subpixel_and_sdf() {
+    let font = Font::from_bytes(build_synthetic_ttf("FeroRaster", false)).unwrap();
+
+    // Solid box 'A' ([50..650] x [0..700]) at 20px -> [1..13] x [0..14] = 12x14 solid pixels
+    let r_a = rasterize_glyph(&font, font.lookup_glyph('A'), 20.0, 0.0);
+    assert_eq!(r_a.metrics.width, 12);
+    assert_eq!(r_a.metrics.height, 14);
+    assert_eq!(r_a.bitmap.len(), 12 * 14);
+    // Interior pixels should be fully covered (255)
+    assert_eq!(r_a.bitmap[7 * 12 + 6], 255);
+
+    // Subpixel shift 0.5px widens box by 1px with ~50% coverage on left & right edge columns!
+    let r_sub = rasterize_glyph(&font, font.lookup_glyph('A'), 20.0, 0.5);
+    assert_eq!(r_sub.metrics.width, 13);
+    let left_edge = r_sub.bitmap[7 * 13];
+    let right_edge = r_sub.bitmap[7 * 13 + 12];
+    assert!(left_edge >= 120 && left_edge <= 135, "left={}", left_edge);
+    assert!(right_edge >= 120 && right_edge <= 135, "right={}", right_edge);
+
+    // Curved glyph 'O' has both interior (255) and anti-aliased edge pixels (0 < cov < 255)
+    let r_o = rasterize_glyph(&font, font.lookup_glyph('O'), 32.0, 0.0);
+    let w = r_o.metrics.width as usize;
+    let h = r_o.metrics.height as usize;
+    assert_eq!(r_o.bitmap[(h / 2) * w + (w / 2)], 255);
+    let has_aa = r_o.bitmap.iter().any(|&v| v > 10 && v < 245);
+    assert!(has_aa, "expected anti-aliased edge pixels on curved glyph O");
+
+    // SDF rasterization: center > 200 (deep inside), corner < 50 (far outside), edge around 128
+    let sdf = rasterize_sdf(&font, font.lookup_glyph('A'), 20.0, 4);
+    let sw = sdf.metrics.width as usize;
+    let sh = sdf.metrics.height as usize;
+    assert_eq!(sw, 20);
+    assert_eq!(sh, 22);
+    assert!(sdf.bitmap[0] < 40, "corner={}", sdf.bitmap[0]);
+    assert!(sdf.bitmap[(sh / 2) * sw + (sw / 2)] > 220);
+}
+
+#[test]
+fn layout_fallback_wrapping_alignment_and_hit_testing() {
+    let latin = Font::from_bytes(build_synthetic_ttf("Latin", false)).unwrap();
+    let cjk = Font::from_bytes(build_synthetic_ttf("CJK", true)).unwrap();
+
+    let mut coll = FontCollection::new();
+    let id_latin = coll.push(latin);
+    let id_cjk = coll.push(cjk);
+
+    // Mixed Latin + CJK fallback: 'A', 'V' from Latin (with kerning), '中' from CJK fallback!
+    let style = TextStyle {
+        font_size: 20.0,
+        font_id: id_latin,
+        ..TextStyle::default()
+    };
+    let layout = TextLayout::compute(&coll, "AV中", style, LayoutOptions::default());
+    assert_eq!(layout.lines().len(), 1);
+    assert_eq!(layout.glyphs().len(), 3);
+    assert_eq!(layout.glyphs()[0].font_id, id_latin);
+    assert_eq!(layout.glyphs()[1].font_id, id_latin);
+    assert_eq!(layout.glyphs()[2].font_id, id_cjk);
+    // 'A' advance = 14px + kern(-2px) = 12px
+    assert!((layout.glyphs()[1].x - 12.0).abs() < 1e-3);
+    // '中' starts at 12 + 14 = 26px, ends at 26 + 20 = 46px
+    assert!((layout.glyphs()[2].x - 26.0).abs() < 1e-3);
+    assert!((layout.width() - 46.0).abs() < 1e-3);
+
+    // Word & CJK wrapping with max_width = 30px
+    let wrapped = TextLayout::compute(
+        &coll,
+        "AA BB 中中",
+        style,
+        LayoutOptions {
+            max_width: Some(32.0),
+            align: TextAlign::Center,
+            wrap: WrapMode::WordOrChar,
+            ..LayoutOptions::default()
+        },
+    );
+    assert!(wrapped.lines().len() >= 3);
+    // Centered line has positive left_x
+    assert!(wrapped.lines()[0].left_x > 0.0);
+
+    // Hit-testing & cursor position & selection rects on "AV中"
+    let hit_start = layout.hit_test(1.0, 5.0);
+    assert_eq!(hit_start.byte_index, 0);
+    let hit_mid = layout.hit_test(15.0, 5.0);
+    assert_eq!(hit_mid.byte_index, 1);
+    let hit_cjk = layout.hit_test(30.0, 5.0);
+    assert_eq!(hit_cjk.byte_index, 2);
+    let hit_end = layout.hit_test(100.0, 5.0);
+    assert_eq!(hit_end.byte_index, "AV中".len());
+
+    let cpos = layout.cursor_position(2); // right before '中'
+    assert!((cpos.x - 26.0).abs() < 1e-3);
+
+    let sel = layout.selection_rects(1, "AV中".len()); // "V中"
+    assert_eq!(sel.len(), 1);
+    assert!((sel[0].x - 12.0).abs() < 1e-3);
+    assert!((sel[0].width - 34.0).abs() < 1e-3);
+}
+
+#[test]
+fn error_handling_on_invalid_inputs() {
+    assert!(matches!(
+        Font::from_bytes(vec![1, 2, 3]),
+        Err(FontError::InvalidFormat(_))
+    ));
+    let valid = build_synthetic_ttf("Single", false);
+    assert!(matches!(
+        Font::from_collection(valid, 1),
+        Err(FontError::IndexOutOfBounds { index: 1, count: 1 })
+    ));
+}
+
+#[test]
+fn system_fonts_discovery_and_real_font_rasterize() {
+    let sys = SystemFonts::scan();
+    // On desktop CI/dev machines, if a sans font is installed, verify real TTF/TTC/OTF parsing &
+    // rasterization!
+    if let Ok(font) = sys.load_default_sans() {
+        let g = font.lookup_glyph('g');
+        assert_ne!(g, GlyphId(0));
+        let r = rasterize_glyph(&font, g, 24.0, 0.0);
+        assert!(r.metrics.width > 0 && r.metrics.height > 0);
+        assert!(r.bitmap.iter().any(|&v| v > 128));
+    }
+}

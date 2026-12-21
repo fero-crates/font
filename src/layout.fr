@@ -1,0 +1,697 @@
+//! Multi-font fallback, word/CJK line wrapping, alignment, and cursor hit-testing.
+
+use crate::parser::{Font, GlyphId, LineMetrics};
+
+/// Index identifying a font inside a [`FontCollection`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FontId(pub usize);
+
+/// An ordered fallback chain of parsed [`Font`] faces (e.g. Latin sans + CJK fallback + symbols).
+#[derive(Clone, Default)]
+pub struct FontCollection {
+    fonts: Vec<Font>,
+}
+
+impl FontCollection {
+    /// Creates an empty font collection.
+    pub fn new() -> FontCollection {
+        FontCollection { fonts: Vec::new() }
+    }
+
+    /// Creates a collection containing a single primary font.
+    pub fn from_font(font: Font) -> FontCollection {
+        FontCollection { fonts: vec![font] }
+    }
+
+    /// Appends a font to the fallback chain and returns its [`FontId`].
+    pub fn push(&mut self, font: Font) -> FontId {
+        let id = FontId(self.fonts.len());
+        self.fonts.push(font);
+        id
+    }
+
+    /// Returns the number of loaded fonts in the collection.
+    pub fn len(&self) -> usize {
+        self.fonts.len()
+    }
+
+    /// Returns `true` if no fonts have been added.
+    pub fn is_empty(&self) -> bool {
+        self.fonts.is_empty()
+    }
+
+    /// Returns a reference to the font with `id`, if valid.
+    pub fn get(&self, id: FontId) -> Option<&Font> {
+        self.fonts.get(id.0)
+    }
+
+    /// Resolves `ch` starting from `preferred` and falling back through all other fonts in order.
+    ///
+    /// If no font supports `ch`, returns `(preferred, GlyphId(0))` (`.notdef`) when `preferred`
+    /// is valid, or `None` if the collection is empty.
+    pub fn resolve_char(&self, ch: char, preferred: FontId) -> Option<(FontId, GlyphId)> {
+        if self.fonts.is_empty() {
+            return None;
+        }
+        let pref = if preferred.0 < self.fonts.len() {
+            preferred
+        } else {
+            FontId(0)
+        };
+        if let Some(gid) = self.fonts[pref.0].try_lookup_glyph(ch) {
+            return Some((pref, gid));
+        }
+        for (idx, f) in self.fonts.iter().enumerate() {
+            if idx == pref.0 {
+                continue;
+            }
+            if let Some(gid) = f.try_lookup_glyph(ch) {
+                return Some((FontId(idx), gid));
+            }
+        }
+        Some((pref, GlyphId(0)))
+    }
+}
+
+/// Horizontal text alignment within a layout box.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextAlign {
+    /// Align lines to the left edge.
+    #[default]
+    Left,
+    /// Center each line horizontally inside `max_width` (or the widest line).
+    Center,
+    /// Align lines to the right edge of `max_width` (or the widest line).
+    Right,
+}
+
+/// Line wrapping strategy when `max_width` is set.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WrapMode {
+    /// Only break on explicit newline characters (`\n`).
+    None,
+    /// Break at whitespace and CJK character boundaries; break long Latin words if needed.
+    #[default]
+    WordOrChar,
+    /// Break strictly at any character boundary.
+    Char,
+}
+
+/// Typography styling parameters for a text run.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct TextStyle {
+    /// Font size in logical pixels.
+    pub font_size: f32,
+    /// Optional explicit line height in logical pixels (defaults to `line_metrics * multiplier`).
+    pub line_height: Option<f32>,
+    /// Extra tracking added between adjacent glyphs in logical pixels.
+    pub letter_spacing: f32,
+    /// Preferred primary [`FontId`] inside the [`FontCollection`].
+    pub font_id: FontId,
+}
+
+impl Default for TextStyle {
+    fn default() -> TextStyle {
+        TextStyle {
+            font_size: 16.0,
+            line_height: None,
+            letter_spacing: 0.0,
+            font_id: FontId(0),
+        }
+    }
+}
+
+/// Box constraints and alignment options for [`TextLayout::compute`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct LayoutOptions {
+    /// Optional maximum line width in logical pixels before wrapping.
+    pub max_width: Option<f32>,
+    /// Optional maximum paragraph height in logical pixels (excess lines are omitted).
+    pub max_height: Option<f32>,
+    /// Horizontal text alignment.
+    pub align: TextAlign,
+    /// Line-wrapping mode when `max_width` is `Some`.
+    pub wrap: WrapMode,
+    /// Multiplier applied to the font's natural line height when `TextStyle::line_height` is
+    /// `None`.
+    pub line_height_multiplier: f32,
+    /// Number of horizontal subpixel quantization bins (`1` disables subpixel binning; `4` uses
+    /// 1/4 px).
+    pub subpixel_bins: u8,
+}
+
+impl Default for LayoutOptions {
+    fn default() -> LayoutOptions {
+        LayoutOptions {
+            max_width: None,
+            max_height: None,
+            align: TextAlign::Left,
+            wrap: WrapMode::WordOrChar,
+            line_height_multiplier: 1.15,
+            subpixel_bins: 4,
+        }
+    }
+}
+
+/// A single positioned glyph produced by [`TextLayout::compute`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct PositionedGlyph {
+    /// Font face that provided this glyph.
+    pub font_id: FontId,
+    /// Glyph identifier inside `font_id`.
+    pub glyph_id: GlyphId,
+    /// Original Unicode scalar value.
+    pub ch: char,
+    /// UTF-8 byte offset of `ch` in the input string.
+    pub byte_index: usize,
+    /// UTF-8 byte length of `ch` in the input string.
+    pub byte_len: usize,
+    /// Pen X coordinate (logical pixels, relative to layout origin).
+    pub x: f32,
+    /// Baseline Y coordinate (logical pixels, Y-down from layout top).
+    pub baseline_y: f32,
+    /// Horizontal advance of this glyph (including kerning and letter spacing).
+    pub advance: f32,
+    /// Zero-based line index.
+    pub line_index: usize,
+    /// Effective font size in logical pixels.
+    pub font_size: f32,
+    /// Quantized subpixel bin in `0..subpixel_bins`.
+    pub subpixel_bin: u8,
+}
+
+/// Vertical and horizontal bounds of a laid-out line of text.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct LayoutLine {
+    /// Zero-based line index.
+    pub index: usize,
+    /// Baseline Y coordinate (Y-down from layout top).
+    pub baseline_y: f32,
+    /// Top Y coordinate of the line box.
+    pub top_y: f32,
+    /// Bottom Y coordinate of the line box.
+    pub bottom_y: f32,
+    /// Horizontal starting X of the line (after alignment).
+    pub left_x: f32,
+    /// Measured width of the line's glyphs.
+    pub width: f32,
+    /// First glyph index (inclusive) in [`TextLayout::glyphs`].
+    pub glyph_start: usize,
+    /// Last glyph index (exclusive) in [`TextLayout::glyphs`].
+    pub glyph_end: usize,
+    /// First UTF-8 byte offset (inclusive) in the original string.
+    pub byte_start: usize,
+    /// Last UTF-8 byte offset (exclusive) in the original string.
+    pub byte_end: usize,
+}
+
+/// Result of hit-testing a 2D point against a [`TextLayout`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct CursorPosition {
+    /// UTF-8 byte index in the original text string where the caret sits.
+    pub byte_index: usize,
+    /// Zero-based line index containing the caret.
+    pub line_index: usize,
+    /// Caret X position in logical pixels.
+    pub x: f32,
+    /// Caret top Y position in logical pixels.
+    pub y: f32,
+    /// Caret height (line height) in logical pixels.
+    pub height: f32,
+}
+
+/// A highlighted rectangle covering part of a text selection range.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SelectionRect {
+    /// Left X coordinate in logical pixels.
+    pub x: f32,
+    /// Top Y coordinate in logical pixels.
+    pub y: f32,
+    /// Width in logical pixels.
+    pub width: f32,
+    /// Height in logical pixels.
+    pub height: f32,
+}
+
+/// A fully laid-out block of text with positioned glyphs, line boxes, and cursor/selection queries.
+#[derive(Clone, Debug, Default)]
+pub struct TextLayout {
+    glyphs: Vec<PositionedGlyph>,
+    lines: Vec<LayoutLine>,
+    width: f32,
+    height: f32,
+    text_len: usize,
+    default_line_height: f32,
+}
+
+#[derive(Copy, Clone)]
+struct ShapedChar {
+    font_id: FontId,
+    glyph_id: GlyphId,
+    ch: char,
+    byte_index: usize,
+    byte_len: usize,
+    advance: f32,
+}
+
+impl TextLayout {
+    /// Computes line breaks, fallback glyph resolution, kerning, and alignment for `text`.
+    pub fn compute(
+        fonts: &FontCollection,
+        text: &str,
+        style: TextStyle,
+        options: LayoutOptions,
+    ) -> TextLayout {
+        if fonts.is_empty() {
+            return TextLayout {
+                text_len: text.len(),
+                ..TextLayout::default()
+            };
+        }
+
+        let pref_id = if style.font_id.0 < fonts.len() {
+            style.font_id
+        } else {
+            FontId(0)
+        };
+        let primary = fonts.get(pref_id).unwrap();
+        let lm: LineMetrics = primary.horizontal_line_metrics(style.font_size);
+        let natural_lh = if lm.new_line_size > 0.0 {
+            lm.new_line_size
+        } else {
+            style.font_size * 1.2
+        };
+        let line_height = style
+            .line_height
+            .unwrap_or(natural_lh * options.line_height_multiplier.max(0.5));
+        let ascent = if lm.ascent > 0.0 {
+            lm.ascent
+        } else {
+            style.font_size * 0.8
+        };
+        let leading = ((line_height - (lm.ascent - lm.descent)) * 0.5).max(0.0);
+        let baseline_offset = leading + ascent;
+        let bins = options.subpixel_bins.max(1);
+
+        // Split into hard paragraphs on '\n', shape each paragraph, and wrap as needed.
+        let mut all_glyphs: Vec<PositionedGlyph> = Vec::new();
+        let mut all_lines: Vec<LayoutLine> = Vec::new();
+        let mut y_cursor = 0.0f32;
+        let mut max_line_w = 0.0f32;
+
+        let mut para_start = 0usize;
+        let bytes = text.as_bytes();
+        loop {
+            let mut para_end = para_start;
+            while para_end < bytes.len() && bytes[para_end] != b'\n' {
+                para_end += 1;
+            }
+            let raw_slice = &text[para_start..para_end];
+            let trimmed_cr = raw_slice.strip_suffix('\r').unwrap_or(raw_slice);
+            let shaped = shape_paragraph(fonts, trimmed_cr, para_start, style);
+            let wrapped = wrap_shaped_line(&shaped, options.max_width, options.wrap);
+
+            for line_items in wrapped.iter() {
+                if let Some(mh) = options.max_height {
+                    if !all_lines.is_empty() && y_cursor + line_height > mh + 0.01 {
+                        break;
+                    }
+                }
+                let line_idx = all_lines.len();
+                let glyph_start = all_glyphs.len();
+                let mut pen_x = 0.0f32;
+                let baseline_y = y_cursor + baseline_offset;
+
+                for sc in line_items.iter() {
+                    let frac = pen_x - pen_x.floor();
+                    let bin = ((frac * (bins as f32)).floor() as u8).min(bins - 1);
+                    all_glyphs.push(PositionedGlyph {
+                        font_id: sc.font_id,
+                        glyph_id: sc.glyph_id,
+                        ch: sc.ch,
+                        byte_index: sc.byte_index,
+                        byte_len: sc.byte_len,
+                        x: pen_x,
+                        baseline_y,
+                        advance: sc.advance,
+                        line_index: line_idx,
+                        font_size: style.font_size,
+                        subpixel_bin: bin,
+                    });
+                    pen_x += sc.advance;
+                }
+
+                // Visual width ignores trailing whitespace when aligning
+                let mut vis_w = pen_x;
+                for sc in line_items.iter().rev() {
+                    if sc.ch.is_whitespace() {
+                        vis_w -= sc.advance;
+                    } else {
+                        break;
+                    }
+                }
+                let line_w = vis_w.max(0.0);
+                if line_w > max_line_w {
+                    max_line_w = line_w;
+                }
+
+                let (b_start, b_end) = match (line_items.first(), line_items.last()) {
+                    (Some(first), Some(last)) => {
+                        (first.byte_index, last.byte_index + last.byte_len)
+                    }
+                    _ => (para_start, para_start),
+                };
+
+                all_lines.push(LayoutLine {
+                    index: line_idx,
+                    baseline_y,
+                    top_y: y_cursor,
+                    bottom_y: y_cursor + line_height,
+                    left_x: 0.0,
+                    width: line_w,
+                    glyph_start,
+                    glyph_end: all_glyphs.len(),
+                    byte_start: b_start,
+                    byte_end: b_end,
+                });
+                y_cursor += line_height;
+            }
+
+            if para_end >= bytes.len() {
+                break;
+            }
+            para_start = para_end + 1;
+        }
+
+        // Apply horizontal alignment
+        let box_w = options.max_width.unwrap_or(max_line_w);
+        if options.align != TextAlign::Left {
+            for line in all_lines.iter_mut() {
+                let shift = match options.align {
+                    TextAlign::Left => 0.0,
+                    TextAlign::Center => ((box_w - line.width) * 0.5).max(0.0),
+                    TextAlign::Right => (box_w - line.width).max(0.0),
+                };
+                line.left_x = shift;
+                for g in all_glyphs[line.glyph_start..line.glyph_end].iter_mut() {
+                    g.x += shift;
+                    let frac = g.x - g.x.floor();
+                    g.subpixel_bin = ((frac * (bins as f32)).floor() as u8).min(bins - 1);
+                }
+            }
+        }
+
+        TextLayout {
+            glyphs: all_glyphs,
+            lines: all_lines,
+            width: max_line_w,
+            height: y_cursor,
+            text_len: text.len(),
+            default_line_height: line_height,
+        }
+    }
+
+    /// All laid-out glyphs across all lines.
+    pub fn glyphs(&self) -> &[PositionedGlyph] {
+        &self.glyphs
+    }
+
+    /// All laid-out line boxes.
+    pub fn lines(&self) -> &[LayoutLine] {
+        &self.lines
+    }
+
+    /// Maximum measured line width in logical pixels.
+    pub fn width(&self) -> f32 {
+        self.width
+    }
+
+    /// Total laid-out paragraph height in logical pixels.
+    pub fn height(&self) -> f32 {
+        self.height
+    }
+
+    /// Hit-tests a logical pixel point `(x, y)` and returns the nearest caret [`CursorPosition`].
+    ///
+    /// Useful for mouse clicks and dragging selections, as well as placing OS IME candidate
+    /// windows.
+    pub fn hit_test(&self, x: f32, y: f32) -> CursorPosition {
+        if self.lines.is_empty() {
+            return CursorPosition {
+                byte_index: 0,
+                line_index: 0,
+                x: 0.0,
+                y: 0.0,
+                height: self.default_line_height,
+            };
+        }
+
+        // Pick line by Y coordinate
+        let mut target_line = &self.lines[0];
+        for line in self.lines.iter() {
+            if y < line.bottom_y {
+                target_line = line;
+                break;
+            }
+            target_line = line;
+        }
+
+        let lh = target_line.bottom_y - target_line.top_y;
+        let slice = &self.glyphs[target_line.glyph_start..target_line.glyph_end];
+        if slice.is_empty() {
+            return CursorPosition {
+                byte_index: target_line.byte_start,
+                line_index: target_line.index,
+                x: target_line.left_x,
+                y: target_line.top_y,
+                height: lh,
+            };
+        }
+
+        for g in slice.iter() {
+            let mid = g.x + g.advance * 0.5;
+            if x < mid {
+                return CursorPosition {
+                    byte_index: g.byte_index,
+                    line_index: target_line.index,
+                    x: g.x,
+                    y: target_line.top_y,
+                    height: lh,
+                };
+            }
+        }
+
+        let last = slice[slice.len() - 1];
+        CursorPosition {
+            byte_index: last.byte_index + last.byte_len,
+            line_index: target_line.index,
+            x: last.x + last.advance,
+            y: target_line.top_y,
+            height: lh,
+        }
+    }
+
+    /// Returns the caret position `(x, y, height)` for a UTF-8 `byte_index` in the original text.
+    ///
+    /// Directly pairs with `window::Window::set_ime_cursor_area` for CJK IME candidate positioning.
+    pub fn cursor_position(&self, byte_index: usize) -> CursorPosition {
+        let clamped = byte_index.min(self.text_len);
+        if self.lines.is_empty() {
+            return CursorPosition {
+                byte_index: clamped,
+                line_index: 0,
+                x: 0.0,
+                y: 0.0,
+                height: self.default_line_height,
+            };
+        }
+
+        for line in self.lines.iter() {
+            let lh = line.bottom_y - line.top_y;
+            let slice = &self.glyphs[line.glyph_start..line.glyph_end];
+            for g in slice.iter() {
+                if clamped <= g.byte_index {
+                    return CursorPosition {
+                        byte_index: g.byte_index,
+                        line_index: line.index,
+                        x: g.x,
+                        y: line.top_y,
+                        height: lh,
+                    };
+                }
+            }
+            if clamped <= line.byte_end {
+                let end_x = slice
+                    .last()
+                    .map_or(line.left_x, |last| last.x + last.advance);
+                return CursorPosition {
+                    byte_index: clamped,
+                    line_index: line.index,
+                    x: end_x,
+                    y: line.top_y,
+                    height: lh,
+                };
+            }
+        }
+
+        let last_line = &self.lines[self.lines.len() - 1];
+        let slice = &self.glyphs[last_line.glyph_start..last_line.glyph_end];
+        let end_x = slice
+            .last()
+            .map_or(last_line.left_x, |last| last.x + last.advance);
+        CursorPosition {
+            byte_index: clamped,
+            line_index: last_line.index,
+            x: end_x,
+            y: last_line.top_y,
+            height: last_line.bottom_y - last_line.top_y,
+        }
+    }
+
+    /// Computes highlight rectangles covering the UTF-8 byte range `start_byte..end_byte`.
+    pub fn selection_rects(&self, start_byte: usize, end_byte: usize) -> Vec<SelectionRect> {
+        let (lo, hi) = if start_byte <= end_byte {
+            (start_byte, end_byte)
+        } else {
+            (end_byte, start_byte)
+        };
+        if lo == hi {
+            return Vec::new();
+        }
+        let mut rects = Vec::new();
+        for line in self.lines.iter() {
+            let slice = &self.glyphs[line.glyph_start..line.glyph_end];
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            for g in slice.iter() {
+                if g.byte_index + g.byte_len > lo && g.byte_index < hi {
+                    if g.x < min_x {
+                        min_x = g.x;
+                    }
+                    let right = g.x + g.advance;
+                    if right > max_x {
+                        max_x = right;
+                    }
+                }
+            }
+            if min_x < max_x {
+                rects.push(SelectionRect {
+                    x: min_x,
+                    y: line.top_y,
+                    width: max_x - min_x,
+                    height: line.bottom_y - line.top_y,
+                });
+            }
+        }
+        rects
+    }
+}
+
+fn shape_paragraph(
+    fonts: &FontCollection,
+    para: &str,
+    base_byte: usize,
+    style: TextStyle,
+) -> Vec<ShapedChar> {
+    let mut out = Vec::new();
+    let mut prev: Option<(FontId, GlyphId)> = None;
+
+    for (rel_idx, ch) in para.char_indices() {
+        let Some((fid, gid)) = fonts.resolve_char(ch, style.font_id) else {
+            continue;
+        };
+        let font = fonts.get(fid).unwrap();
+        let kern = match prev {
+            Some((pf, pg)) if pf == fid => font.horizontal_kern(pg, gid, style.font_size),
+            _ => 0.0,
+        };
+        if let Some(last) = out.last_mut() {
+            let l: &mut ShapedChar = last;
+            l.advance += kern;
+        }
+        let adv = font.advance_width(gid, style.font_size) + style.letter_spacing;
+        out.push(ShapedChar {
+            font_id: fid,
+            glyph_id: gid,
+            ch,
+            byte_index: base_byte + rel_idx,
+            byte_len: ch.len_utf8(),
+            advance: adv.max(0.0),
+        });
+        prev = Some((fid, gid));
+    }
+    out
+}
+
+fn is_cjk_breakable(ch: char) -> bool {
+    let c = ch as u32;
+    (0x3000..=0x30ff).contains(&c)
+        || (0x3400..=0x4dbf).contains(&c)
+        || (0x4e00..=0x9fff).contains(&c)
+        || (0xac00..=0xd7af).contains(&c)
+        || (0xf900..=0xfaff).contains(&c)
+        || (0xff00..=0xffef).contains(&c)
+        || (0x20000..=0x2fa1f).contains(&c)
+}
+
+fn wrap_shaped_line(
+    shaped: &[ShapedChar],
+    max_width: Option<f32>,
+    mode: WrapMode,
+) -> Vec<Vec<ShapedChar>> {
+    if shaped.is_empty() {
+        return vec![Vec::new()];
+    }
+    let Some(limit) = max_width else {
+        return vec![shaped.to_vec()];
+    };
+    if mode == WrapMode::None || limit <= 0.0 {
+        return vec![shaped.to_vec()];
+    }
+
+    let mut lines: Vec<Vec<ShapedChar>> = Vec::new();
+    let mut cur: Vec<ShapedChar> = Vec::new();
+    let mut cur_w = 0.0f32;
+    let mut last_break_idx: Option<usize> = None;
+
+    for &sc in shaped.iter() {
+        let is_ws = sc.ch.is_whitespace();
+        let next_w = cur_w + sc.advance;
+
+        if !cur.is_empty() && !is_ws && next_w > limit + 0.001 {
+            if mode == WrapMode::WordOrChar {
+                if let Some(brk) = last_break_idx {
+                    if brk > 0 && brk <= cur.len() {
+                        let tail: Vec<ShapedChar> = cur.drain(brk..).collect();
+                        lines.push(std::mem::take(&mut cur));
+                        cur = tail;
+                        cur_w = cur.iter().map(|g| g.advance).sum();
+                        last_break_idx = None;
+                        if cur_w + sc.advance <= limit + 0.001 {
+                            cur.push(sc);
+                            cur_w += sc.advance;
+                            if is_cjk_breakable(sc.ch) {
+                                last_break_idx = Some(cur.len());
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            lines.push(std::mem::take(&mut cur));
+            cur_w = 0.0;
+            last_break_idx = None;
+        }
+
+        cur.push(sc);
+        cur_w += sc.advance;
+        if mode == WrapMode::Char || is_ws || is_cjk_breakable(sc.ch) {
+            last_break_idx = Some(cur.len());
+        }
+    }
+
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}

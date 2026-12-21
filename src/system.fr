@@ -1,0 +1,273 @@
+//! Cross-platform zero-dependency system font discovery.
+
+use std::path::Path;
+
+use crate::{
+    error::{FontError, FontResult},
+    parser::{Font, collection_count, parse_face_metadata},
+};
+
+/// Metadata describing an installed OS font face discovered by [`SystemFonts::scan`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemFontInfo {
+    /// Filesystem path to the `.ttf`, `.otf`, or `.ttc` file.
+    pub path: String,
+    /// Face index inside a `.ttc` collection (`0` for standalone files).
+    pub index: u32,
+    /// Family name parsed from the `name` table (or filename stem fallback).
+    pub family: String,
+    /// Subfamily / style name (e.g. `"Regular"`, `"Bold"`).
+    pub subfamily: String,
+    /// Numeric weight (`400` regular, `700` bold).
+    pub weight: u16,
+    /// Whether the face is italic / oblique.
+    pub is_italic: bool,
+    /// Whether the face is fixed-pitch / monospace.
+    pub is_monospace: bool,
+}
+
+/// Index of installed system fonts discovered from standard platform directories.
+#[derive(Clone, Debug, Default)]
+pub struct SystemFonts {
+    faces: Vec<SystemFontInfo>,
+}
+
+impl SystemFonts {
+    /// Scans standard OS font directories without invoking any C libraries.
+    ///
+    /// - **macOS**: `/System/Library/Fonts`, `/Library/Fonts`, `~/Library/Fonts`
+    /// - **Windows**: `C:\Windows\Fonts`, `%LOCALAPPDATA%\Microsoft\Windows\Fonts`
+    /// - **Linux/Unix**: `/usr/share/fonts`, `/usr/local/share/fonts`, `~/.local/share/fonts`,
+    ///   `~/.fonts`
+    pub fn scan() -> SystemFonts {
+        let dirs = default_font_dirs();
+        let mut faces = Vec::new();
+        for dir in dirs.iter() {
+            scan_dir_recursive(Path::new(dir), 0, &mut faces);
+        }
+        SystemFonts { faces }
+    }
+
+    /// Scans a custom list of directories for `.ttf`, `.otf`, and `.ttc` files.
+    pub fn scan_dirs(dirs: &[&str]) -> SystemFonts {
+        let mut faces = Vec::new();
+        for dir in dirs.iter() {
+            scan_dir_recursive(Path::new(dir), 0, &mut faces);
+        }
+        SystemFonts { faces }
+    }
+
+    /// All discovered system font faces.
+    pub fn faces(&self) -> &[SystemFontInfo] {
+        &self.faces
+    }
+
+    /// Finds the best matching face for `family` (case-insensitive substring or exact match).
+    pub fn find_family(&self, family: &str) -> Option<&SystemFontInfo> {
+        let needle = family.to_lowercase();
+        // Prefer exact non-italic regular match first
+        let mut best: Option<(i32, &SystemFontInfo)> = None;
+        for info in self.faces.iter() {
+            let fam_l = info.family.to_lowercase();
+            let score = if fam_l == needle {
+                100
+            } else if fam_l.contains(&needle) {
+                50
+            } else {
+                continue;
+            };
+            let style_bonus =
+                if !info.is_italic { 10 } else { 0 } + if info.weight == 400 { 10 } else { 0 };
+            let total = score + style_bonus;
+            if best.map_or(true, |(bs, _)| total > bs) {
+                best = Some((total, info));
+            }
+        }
+        best.map(|(_, info)| info)
+    }
+
+    /// Loads a parsed [`Font`] from a [`SystemFontInfo`] entry.
+    pub fn load(&self, info: &SystemFontInfo) -> FontResult<Font> {
+        Font::from_file_index(&info.path, info.index)
+    }
+
+    /// Attempts to load a default sans-serif UI font for the current operating system.
+    pub fn load_default_sans(&self) -> FontResult<Font> {
+        let candidates = [
+            "Helvetica Neue",
+            "Helvetica",
+            "Arial",
+            "Segoe UI",
+            "SF Pro",
+            "DejaVu Sans",
+            "Liberation Sans",
+            "Noto Sans",
+            "Ubuntu",
+            "FreeSans",
+        ];
+        for name in candidates.iter() {
+            if let Some(info) = self.find_family(name) {
+                if let Ok(font) = self.load(info) {
+                    return Ok(font);
+                }
+            }
+        }
+        for info in self.faces.iter() {
+            if !info.is_monospace && !info.is_italic {
+                if let Ok(font) = self.load(info) {
+                    return Ok(font);
+                }
+            }
+        }
+        Err(FontError::FontNotFound(
+            "no default sans-serif font found on this system".to_string(),
+        ))
+    }
+
+    /// Attempts to load a default monospace font for code editors and terminals.
+    pub fn load_default_mono(&self) -> FontResult<Font> {
+        let candidates = [
+            "Menlo",
+            "SF Mono",
+            "Monaco",
+            "Cascadia Mono",
+            "Consolas",
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+            "Noto Sans Mono",
+            "Courier New",
+            "Courier",
+        ];
+        for name in candidates.iter() {
+            if let Some(info) = self.find_family(name) {
+                if let Ok(font) = self.load(info) {
+                    return Ok(font);
+                }
+            }
+        }
+        for info in self.faces.iter() {
+            if info.is_monospace {
+                if let Ok(font) = self.load(info) {
+                    return Ok(font);
+                }
+            }
+        }
+        Err(FontError::FontNotFound(
+            "no default monospace font found on this system".to_string(),
+        ))
+    }
+
+    /// Attempts to load a system CJK fallback font (Chinese / Japanese / Korean).
+    pub fn load_default_cjk(&self) -> FontResult<Font> {
+        let candidates = [
+            "PingFang SC",
+            "Hiragino Sans GB",
+            "Hiragino Kaku Gothic",
+            "Songti SC",
+            "STHeiti",
+            "Microsoft YaHei",
+            "SimHei",
+            "SimSun",
+            "Noto Sans CJK",
+            "Noto Serif CJK",
+            "WenQuanYi",
+            "Arial Unicode",
+        ];
+        for name in candidates.iter() {
+            if let Some(info) = self.find_family(name) {
+                if let Ok(font) = self.load(info) {
+                    return Ok(font);
+                }
+            }
+        }
+        Err(FontError::FontNotFound(
+            "no CJK system font found on this system".to_string(),
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn default_font_dirs() -> Vec<String> {
+    let mut dirs = vec![
+        "/System/Library/Fonts".to_string(),
+        "/System/Library/Fonts/Supplemental".to_string(),
+        "/Library/Fonts".to_string(),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(format!("{}/Library/Fonts", home));
+    }
+    dirs
+}
+
+#[cfg(target_os = "windows")]
+fn default_font_dirs() -> Vec<String> {
+    let mut dirs = vec!["C:\\Windows\\Fonts".to_string()];
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        dirs.push(format!("{}\\Microsoft\\Windows\\Fonts", local));
+    }
+    dirs
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+fn default_font_dirs() -> Vec<String> {
+    let mut dirs = vec![
+        "/usr/share/fonts".to_string(),
+        "/usr/local/share/fonts".to_string(),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(format!("{}/.local/share/fonts", home));
+        dirs.push(format!("{}/.fonts", home));
+    }
+    dirs
+}
+
+fn scan_dir_recursive(dir: &Path, depth: u32, out: &mut Vec<SystemFontInfo>) {
+    if depth > 4 || !dir.exists() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            scan_dir_recursive(&path, depth + 1, out);
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let ext_l = ext.to_lowercase();
+        if ext_l != "ttf" && ext_l != "otf" && ext_l != "ttc" {
+            continue;
+        }
+        let Some(path_str) = path.to_str() else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let count = collection_count(&bytes).unwrap_or(0).min(16);
+        for idx in 0..count {
+            if let Ok(m) = parse_face_metadata(&bytes, idx) {
+                let family = if m.family.is_empty() {
+                    path.file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Unknown")
+                        .to_string()
+                } else {
+                    m.family
+                };
+                out.push(SystemFontInfo {
+                    path: path_str.to_string(),
+                    index: idx,
+                    family,
+                    subfamily: m.subfamily,
+                    weight: m.weight,
+                    is_italic: m.is_italic,
+                    is_monospace: m.is_monospace,
+                });
+            }
+        }
+    }
+}

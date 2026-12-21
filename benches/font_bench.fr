@@ -1,0 +1,157 @@
+//! Benchmarks for glyph rasterization, SDF generation, and paragraph layout.
+
+use font::{
+    Font, FontCollection, LayoutOptions, TextLayout, TextStyle, rasterize_glyph, rasterize_sdf,
+};
+
+fn build_bench_ttf() -> Vec<u8> {
+    fn u16be(b: &mut Vec<u8>, v: u16) {
+        b.push((v >> 8) as u8);
+        b.push((v & 0xff) as u8);
+    }
+    fn u32be(b: &mut Vec<u8>, v: u32) {
+        b.push((v >> 24) as u8);
+        b.push(((v >> 16) & 0xff) as u8);
+        b.push(((v >> 8) & 0xff) as u8);
+        b.push((v & 0xff) as u8);
+    }
+    let pts: [(i16, i16, bool); 8] = [
+        (350, 0, true),
+        (650, 0, false),
+        (650, 350, true),
+        (650, 700, false),
+        (350, 700, true),
+        (50, 700, false),
+        (50, 350, true),
+        (50, 0, false),
+    ];
+    let mut g = Vec::new();
+    u16be(&mut g, 1);
+    u16be(&mut g, 50);
+    u16be(&mut g, 0);
+    u16be(&mut g, 650);
+    u16be(&mut g, 700);
+    u16be(&mut g, 7);
+    u16be(&mut g, 0);
+    for &(_, _, on) in pts.iter() {
+        g.push(if on { 1 } else { 0 });
+    }
+    let mut px = 0i16;
+    for &(x, _, _) in pts.iter() {
+        u16be(&mut g, (x - px) as u16);
+        px = x;
+    }
+    let mut py = 0i16;
+    for &(_, y, _) in pts.iter() {
+        u16be(&mut g, (y - py) as u16);
+        py = y;
+    }
+    while (g.len() & 3) != 0 {
+        g.push(0);
+    }
+
+    let mut head = vec![0u8; 54];
+    head[18] = (1000u16 >> 8) as u8;
+    head[19] = (1000u16 & 0xff) as u8;
+    head[51] = 1;
+    let mut hhea = vec![0u8; 36];
+    hhea[4] = (800u16 >> 8) as u8;
+    hhea[5] = (800u16 & 0xff) as u8;
+    hhea[35] = 2;
+    let mut maxp = Vec::new();
+    u32be(&mut maxp, 0x00010000);
+    u16be(&mut maxp, 2);
+    let mut hmtx = Vec::new();
+    u16be(&mut hmtx, 500);
+    u16be(&mut hmtx, 0);
+    u16be(&mut hmtx, 700);
+    u16be(&mut hmtx, 50);
+    let mut loca = Vec::new();
+    u32be(&mut loca, 0);
+    u32be(&mut loca, 0);
+    u32be(&mut loca, g.len() as u32);
+    let mut cmap = Vec::new();
+    u16be(&mut cmap, 0);
+    u16be(&mut cmap, 1);
+    u16be(&mut cmap, 3);
+    u16be(&mut cmap, 10);
+    u32be(&mut cmap, 12);
+    u16be(&mut cmap, 12);
+    u16be(&mut cmap, 0);
+    u32be(&mut cmap, 28);
+    u32be(&mut cmap, 0);
+    u32be(&mut cmap, 1);
+    u32be(&mut cmap, 32);
+    u32be(&mut cmap, 126);
+    u32be(&mut cmap, 1);
+
+    let all: Vec<(&[u8], Vec<u8>)> = vec![
+        (b"cmap", cmap),
+        (b"glyf", g),
+        (b"head", head),
+        (b"hhea", hhea),
+        (b"hmtx", hmtx),
+        (b"loca", loca),
+        (b"maxp", maxp),
+    ];
+
+    let mut out = Vec::new();
+    u32be(&mut out, 0x00010000);
+    u16be(&mut out, all.len() as u16);
+    u16be(&mut out, 64);
+    u16be(&mut out, 2);
+    u16be(&mut out, 48);
+    let mut off = 12 + all.len() * 16;
+    let mut bodies = Vec::new();
+    for (tag, mut bytes) in all {
+        let len = bytes.len();
+        while (bytes.len() & 3) != 0 {
+            bytes.push(0);
+        }
+        out.extend_from_slice(tag);
+        u32be(&mut out, 0);
+        u32be(&mut out, off as u32);
+        u32be(&mut out, len as u32);
+        off += bytes.len();
+        bodies.push(bytes);
+    }
+    for b in bodies {
+        out.extend_from_slice(&b);
+    }
+    out
+}
+
+#[bench]
+fn bench_rasterize_curved_glyph_32px(b: &mut std::bench::Bencher) {
+    let font = Font::from_bytes(build_bench_ttf()).unwrap();
+    let gid = font.lookup_glyph('O');
+    b.iter(|| {
+        let r = rasterize_glyph(&font, gid, 32.0, 0.0);
+        std::bench::black_box(r.bitmap.len())
+    });
+}
+
+#[bench]
+fn bench_rasterize_sdf_24px(b: &mut std::bench::Bencher) {
+    let font = Font::from_bytes(build_bench_ttf()).unwrap();
+    let gid = font.lookup_glyph('O');
+    b.iter(|| {
+        let r = rasterize_sdf(&font, gid, 24.0, 4);
+        std::bench::black_box(r.bitmap.len())
+    });
+}
+
+#[bench]
+fn bench_layout_paragraph_200_chars(b: &mut std::bench::Bencher) {
+    let font = Font::from_bytes(build_bench_ttf()).unwrap();
+    let coll = FontCollection::from_font(font);
+    let text = "The quick brown fox jumps over the lazy dog. ".repeat(5);
+    let opts = LayoutOptions {
+        max_width: Some(320.0),
+        ..LayoutOptions::default()
+    };
+    b.iter(|| {
+        let l = TextLayout::compute(&coll, &text, TextStyle::default(), opts);
+        std::bench::black_box(l.glyphs().len())
+    });
+}

@@ -1,0 +1,311 @@
+//! Vector glyph outlines and curve flattening utilities.
+
+/// Axis-aligned bounding box in font or pixel coordinates.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Bounds {
+    /// Minimum X coordinate.
+    pub xmin: f32,
+    /// Minimum Y coordinate.
+    pub ymin: f32,
+    /// Maximum X coordinate.
+    pub xmax: f32,
+    /// Maximum Y coordinate.
+    pub ymax: f32,
+}
+
+impl Bounds {
+    /// Creates a new bounding box.
+    pub fn new(xmin: f32, ymin: f32, xmax: f32, ymax: f32) -> Bounds {
+        Bounds {
+            xmin,
+            ymin,
+            xmax,
+            ymax,
+        }
+    }
+
+    /// Width (`xmax - xmin`).
+    pub fn width(&self) -> f32 {
+        (self.xmax - self.xmin).max(0.0)
+    }
+
+    /// Height (`ymax - ymin`).
+    pub fn height(&self) -> f32 {
+        (self.ymax - self.ymin).max(0.0)
+    }
+
+    /// Returns `true` if the bounding box has zero area.
+    pub fn is_empty(&self) -> bool {
+        self.xmax <= self.xmin || self.ymax <= self.ymin
+    }
+}
+
+/// A single drawing command in a vector glyph outline (Y-up font coordinate space).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum OutlineCommand {
+    /// Starts a new contour at `(x, y)`.
+    MoveTo(f32, f32),
+    /// Straight line segment to `(x, y)`.
+    LineTo(f32, f32),
+    /// Quadratic Bezier curve with control point `(cx, cy)` and end point `(x, y)`.
+    QuadTo(f32, f32, f32, f32),
+    /// Cubic Bezier curve with control points `(c1x, c1y)`, `(c2x, c2y)` and end point `(x, y)`.
+    CurveTo(f32, f32, f32, f32, f32, f32),
+    /// Closes the current contour back to its starting point.
+    Close,
+}
+
+/// A directed 2D line segment used internally by the analytic rasterizer and SDF generator.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Segment {
+    /// Start X.
+    pub x0: f32,
+    /// Start Y.
+    pub y0: f32,
+    /// End X.
+    pub x1: f32,
+    /// End Y.
+    pub y1: f32,
+}
+
+/// Vector outline of a single glyph in font units (Y-up).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Outline {
+    /// Sequence of contour drawing commands.
+    pub commands: Vec<OutlineCommand>,
+    /// Bounding box in font units.
+    pub bounds: Bounds,
+}
+
+impl Outline {
+    /// Creates an empty outline (e.g., for whitespace glyphs).
+    pub fn empty() -> Outline {
+        Outline {
+            commands: Vec::new(),
+            bounds: Bounds::default(),
+        }
+    }
+
+    /// Returns `true` if the outline contains no drawing commands.
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+
+    /// Recomputes `self.bounds` from all coordinates in `self.commands`.
+    pub fn recompute_bounds(&mut self) {
+        let mut has_pt = false;
+        let mut xmin = f32::INFINITY;
+        let mut ymin = f32::INFINITY;
+        let mut xmax = f32::NEG_INFINITY;
+        let mut ymax = f32::NEG_INFINITY;
+
+        let mut include = |x: f32, y: f32| {
+            has_pt = true;
+            if x < xmin {
+                xmin = x;
+            }
+            if y < ymin {
+                ymin = y;
+            }
+            if x > xmax {
+                xmax = x;
+            }
+            if y > ymax {
+                ymax = y;
+            }
+        };
+
+        for cmd in self.commands.iter() {
+            match *cmd {
+                OutlineCommand::MoveTo(x, y) | OutlineCommand::LineTo(x, y) => include(x, y),
+                OutlineCommand::QuadTo(cx, cy, x, y) => {
+                    include(cx, cy);
+                    include(x, y);
+                }
+                OutlineCommand::CurveTo(c1x, c1y, c2x, c2y, x, y) => {
+                    include(c1x, c1y);
+                    include(c2x, c2y);
+                    include(x, y);
+                }
+                OutlineCommand::Close => {}
+            }
+        }
+
+        self.bounds = if has_pt {
+            Bounds::new(xmin, ymin, xmax, ymax)
+        } else {
+            Bounds::default()
+        };
+    }
+
+    /// Flattens the outline into directed pixel-space line segments with Y-down orientation
+    /// (origin at the top-left of the glyph bitmap, scaled by `scale` and shifted by `(ox, oy)`).
+    ///
+    /// Curves are adaptively subdivided until their midpoint deviation is below `tolerance`
+    /// (in pixels, typically `0.15`).
+    pub fn flatten_y_down(
+        &self,
+        scale: f32,
+        offset_x: f32,
+        offset_y: f32,
+        tolerance: f32,
+    ) -> Vec<Segment> {
+        let mut segs = Vec::new();
+        let tol = tolerance.max(0.02);
+        let mut start_x = 0.0f32;
+        let mut start_y = 0.0f32;
+        let mut cur_x = 0.0f32;
+        let mut cur_y = 0.0f32;
+        let mut open = false;
+
+        let map_x = |x: f32| x * scale + offset_x;
+        let map_y = |y: f32| -y * scale + offset_y;
+
+        for cmd in self.commands.iter() {
+            match *cmd {
+                OutlineCommand::MoveTo(x, y) => {
+                    if open && ((cur_x - start_x).abs() > 1e-5 || (cur_y - start_y).abs() > 1e-5) {
+                        segs.push(Segment {
+                            x0: cur_x,
+                            y0: cur_y,
+                            x1: start_x,
+                            y1: start_y,
+                        });
+                    }
+                    start_x = map_x(x);
+                    start_y = map_y(y);
+                    cur_x = start_x;
+                    cur_y = start_y;
+                    open = true;
+                }
+                OutlineCommand::LineTo(x, y) => {
+                    let nx = map_x(x);
+                    let ny = map_y(y);
+                    if (nx - cur_x).abs() > 1e-5 || (ny - cur_y).abs() > 1e-5 {
+                        segs.push(Segment {
+                            x0: cur_x,
+                            y0: cur_y,
+                            x1: nx,
+                            y1: ny,
+                        });
+                    }
+                    cur_x = nx;
+                    cur_y = ny;
+                }
+                OutlineCommand::QuadTo(cx, cy, x, y) => {
+                    let mcx = map_x(cx);
+                    let mcy = map_y(cy);
+                    let nx = map_x(x);
+                    let ny = map_y(y);
+                    flatten_quad([cur_x, cur_y], [mcx, mcy], [nx, ny], tol, &mut segs, 0);
+                    cur_x = nx;
+                    cur_y = ny;
+                }
+                OutlineCommand::CurveTo(c1x, c1y, c2x, c2y, x, y) => {
+                    let mc1x = map_x(c1x);
+                    let mc1y = map_y(c1y);
+                    let mc2x = map_x(c2x);
+                    let mc2y = map_y(c2y);
+                    let nx = map_x(x);
+                    let ny = map_y(y);
+                    flatten_cubic(
+                        [cur_x, cur_y],
+                        [mc1x, mc1y],
+                        [mc2x, mc2y],
+                        [nx, ny],
+                        tol,
+                        &mut segs,
+                        0,
+                    );
+                    cur_x = nx;
+                    cur_y = ny;
+                }
+                OutlineCommand::Close => {
+                    if open && ((cur_x - start_x).abs() > 1e-5 || (cur_y - start_y).abs() > 1e-5) {
+                        segs.push(Segment {
+                            x0: cur_x,
+                            y0: cur_y,
+                            x1: start_x,
+                            y1: start_y,
+                        });
+                    }
+                    cur_x = start_x;
+                    cur_y = start_y;
+                    open = false;
+                }
+            }
+        }
+        if open && ((cur_x - start_x).abs() > 1e-5 || (cur_y - start_y).abs() > 1e-5) {
+            segs.push(Segment {
+                x0: cur_x,
+                y0: cur_y,
+                x1: start_x,
+                y1: start_y,
+            });
+        }
+        segs
+    }
+}
+
+fn flatten_quad(
+    p0: [f32; 2],
+    c: [f32; 2],
+    p1: [f32; 2],
+    tol: f32,
+    out: &mut Vec<Segment>,
+    depth: u32,
+) {
+    let dx = 0.25 * (p0[0] - 2.0 * c[0] + p1[0]);
+    let dy = 0.25 * (p0[1] - 2.0 * c[1] + p1[1]);
+    if depth >= 8 || (dx * dx + dy * dy) <= tol * tol {
+        if (p1[0] - p0[0]).abs() > 1e-5 || (p1[1] - p0[1]).abs() > 1e-5 {
+            out.push(Segment {
+                x0: p0[0],
+                y0: p0[1],
+                x1: p1[0],
+                y1: p1[1],
+            });
+        }
+        return;
+    }
+    let a = [0.5 * (p0[0] + c[0]), 0.5 * (p0[1] + c[1])];
+    let b = [0.5 * (c[0] + p1[0]), 0.5 * (c[1] + p1[1])];
+    let m = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+    flatten_quad(p0, a, m, tol, out, depth + 1);
+    flatten_quad(m, b, p1, tol, out, depth + 1);
+}
+
+fn flatten_cubic(
+    p0: [f32; 2],
+    c1: [f32; 2],
+    c2: [f32; 2],
+    p1: [f32; 2],
+    tol: f32,
+    out: &mut Vec<Segment>,
+    depth: u32,
+) {
+    let d1x = 3.0 * c1[0] - 2.0 * p0[0] - p1[0];
+    let d1y = 3.0 * c1[1] - 2.0 * p0[1] - p1[1];
+    let d2x = 3.0 * c2[0] - p0[0] - 2.0 * p1[0];
+    let d2y = 3.0 * c2[1] - p0[1] - 2.0 * p1[1];
+    let err_sq = (d1x * d1x + d1y * d1y).max(d2x * d2x + d2y * d2y);
+    if depth >= 8 || err_sq <= 16.0 * tol * tol {
+        if (p1[0] - p0[0]).abs() > 1e-5 || (p1[1] - p0[1]).abs() > 1e-5 {
+            out.push(Segment {
+                x0: p0[0],
+                y0: p0[1],
+                x1: p1[0],
+                y1: p1[1],
+            });
+        }
+        return;
+    }
+    let p01 = [0.5 * (p0[0] + c1[0]), 0.5 * (p0[1] + c1[1])];
+    let p12 = [0.5 * (c1[0] + c2[0]), 0.5 * (c1[1] + c2[1])];
+    let p23 = [0.5 * (c2[0] + p1[0]), 0.5 * (c2[1] + p1[1])];
+    let p012 = [0.5 * (p01[0] + p12[0]), 0.5 * (p01[1] + p12[1])];
+    let p123 = [0.5 * (p12[0] + p23[0]), 0.5 * (p12[1] + p23[1])];
+    let m = [0.5 * (p012[0] + p123[0]), 0.5 * (p012[1] + p123[1])];
+    flatten_cubic(p0, p01, p012, m, tol, out, depth + 1);
+    flatten_cubic(m, p123, p23, p1, tol, out, depth + 1);
+}
