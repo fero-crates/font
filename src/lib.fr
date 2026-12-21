@@ -22,18 +22,24 @@
 #![deny(missing_docs)]
 
 mod error;
+#[cfg(feature = "layout")]
 mod layout;
 mod outline;
 mod parser;
 mod raster;
+#[cfg(feature = "system")]
 mod system;
 
 pub use error::{FontError, FontResult};
+#[cfg(feature = "layout")]
 pub use layout::{
     CursorPosition, FontCollection, FontId, LayoutLine, LayoutOptions, PositionedGlyph,
     SelectionRect, TextAlign, TextLayout, TextStyle, WrapMode,
 };
 pub use outline::{Bounds, Outline, OutlineCommand};
 pub use parser::{Font, FontMetadata, GlyphId, LineMetrics};
-pub use raster::{GlyphMetrics, RasterizedGlyph, rasterize_glyph, rasterize_sdf};
+#[cfg(feature = "sdf")]
+pub use raster::rasterize_sdf;
+pub use raster::{GlyphMetrics, RasterizedGlyph, rasterize_glyph};
+#[cfg(feature = "system")]
 pub use system::{SystemFontInfo, SystemFonts};

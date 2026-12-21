@@ -114,6 +114,7 @@ pub fn rasterize_glyph(
 /// `spread` specifies the padding in pixels around the glyph where the signed distance ramps
 /// smoothly from `0` (outside by `>= spread`) through `128` (exact contour edge) to `255`
 /// (inside by `>= spread`).
+#[cfg(feature = "sdf")]
 pub fn rasterize_sdf(font: &Font, glyph: GlyphId, px_size: f32, spread: u32) -> RasterizedGlyph {
     let advance_width = font.advance_width(glyph, px_size);
     let pad = spread.max(2) as i32;
@@ -349,10 +350,12 @@ fn accumulate_scanline_segment(row: &mut [f32], width: usize, rx0: f32, rx1: f32
     }
 }
 
+#[cfg(feature = "sdf")]
 fn cross_2d(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     ax * by - ay * bx
 }
 
+#[cfg(feature = "sdf")]
 fn point_to_segment_dist_sq(px: f32, py: f32, s: Segment) -> f32 {
     let dx = s.x1 - s.x0;
     let dy = s.y1 - s.y0;

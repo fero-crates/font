@@ -29,3 +29,10 @@ let layout = TextLayout::compute(&fonts, "Hello 世界!", TextStyle::default(), 
 ## License
 
 MIT
+
+## Feature Flags
+
+- `cff` *(default)*: OpenType `.otf` / CFF1 Type 2 CharString outlines.
+- `sdf` *(default)*: Signed Distance Field bitmap generator (`rasterize_sdf`).
+- `layout` *(default)*: Multi-font fallback, wrapping, alignment, and cursor hit-testing (`TextLayout`).
+- `system` *(default)*: Cross-platform OS font directory scanning (`SystemFonts`).

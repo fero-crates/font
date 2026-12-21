@@ -49,6 +49,7 @@ struct TableSlice {
     length: usize,
 }
 
+#[cfg(feature = "cff")]
 #[derive(Clone)]
 struct CffData {
     table_offset: usize,
@@ -58,6 +59,10 @@ struct CffData {
     charstrings: Vec<(usize, usize)>,
     font_matrix_scale: f32,
 }
+
+#[cfg(not(feature = "cff"))]
+#[derive(Clone)]
+struct CffData;
 
 /// A parsed TrueType or OpenType font face.
 ///
@@ -111,6 +116,7 @@ pub(crate) fn collection_count(data: &[u8]) -> FontResult<u32> {
 }
 
 /// Lightweight metadata-only parser for fast system font indexing without cloning `data`.
+#[cfg(feature = "system")]
 pub(crate) fn parse_face_metadata(data: &[u8], index: u32) -> FontResult<FontMetadata> {
     let sfnt_offset = resolve_sfnt_offset(data, index)?;
     let tables = parse_table_directory(data, sfnt_offset)?;
@@ -738,6 +744,7 @@ fn emit_ttf_contour(
 // OpenType CFF1 / Type 2 CharString parser
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "cff")]
 fn parse_cff_index(data: &[u8], offset: usize) -> Option<(Vec<(usize, usize)>, usize)> {
     let count = read_u16_be(data, offset).ok()? as usize;
     if count == 0 {
@@ -765,6 +772,7 @@ fn parse_cff_index(data: &[u8], offset: usize) -> Option<(Vec<(usize, usize)>, u
     Some((ranges, next_offset))
 }
 
+#[cfg(feature = "cff")]
 fn read_cff_off(data: &[u8], pos: usize, size: usize) -> Option<usize> {
     if pos + size > data.len() {
         return None;
@@ -776,6 +784,7 @@ fn read_cff_off(data: &[u8], pos: usize, size: usize) -> Option<usize> {
     Some(v)
 }
 
+#[cfg(feature = "cff")]
 fn parse_cff_dict_entries(data: &[u8], start: usize, end: usize) -> Vec<(u16, Vec<f32>)> {
     let mut entries = Vec::new();
     let mut stack: Vec<f32> = Vec::new();
@@ -822,6 +831,7 @@ fn parse_cff_dict_entries(data: &[u8], start: usize, end: usize) -> Vec<(u16, Ve
     entries
 }
 
+#[cfg(feature = "cff")]
 fn parse_cff_real(data: &[u8], mut pos: usize, end: usize) -> (f32, usize) {
     let mut s = String::new();
     while pos < end {
@@ -843,6 +853,7 @@ fn parse_cff_real(data: &[u8], mut pos: usize, end: usize) -> (f32, usize) {
     (s.parse::<f32>().unwrap_or(0.0), pos)
 }
 
+#[cfg(feature = "cff")]
 fn parse_cff_table(data: &[u8], slice: TableSlice) -> FontResult<CffData> {
     let base = slice.offset;
     if slice.length < 4 {
@@ -908,6 +919,7 @@ fn parse_cff_table(data: &[u8], slice: TableSlice) -> FontResult<CffData> {
     })
 }
 
+#[cfg(feature = "cff")]
 struct CffVm<'a> {
     data: &'a [u8],
     cff: &'a CffData,
@@ -920,6 +932,7 @@ struct CffVm<'a> {
     out: Outline,
 }
 
+#[cfg(feature = "cff")]
 impl<'a> CffVm<'a> {
     fn bias(count: usize) -> i32 {
         if count < 1240 {
@@ -1296,6 +1309,7 @@ impl<'a> CffVm<'a> {
     }
 }
 
+#[cfg(feature = "cff")]
 fn extract_cff_outline(data: &[u8], cff: &CffData, gid: u16) -> Outline {
     let _ = (cff.table_offset, cff.charstrings_offset);
     let Some(&(start, end)) = cff.charstrings.get(gid as usize) else {
@@ -1319,6 +1333,18 @@ fn extract_cff_outline(data: &[u8], cff: &CffData, gid: u16) -> Outline {
 // ---------------------------------------------------------------------------
 // SFNT directory, cmap, kern, name helpers
 // ---------------------------------------------------------------------------
+
+#[cfg(not(feature = "cff"))]
+fn parse_cff_table(_data: &[u8], _slice: TableSlice) -> FontResult<CffData> {
+    Err(FontError::UnsupportedFormat(
+        "OpenType CFF support disabled (enable the `cff` feature)".to_string(),
+    ))
+}
+
+#[cfg(not(feature = "cff"))]
+fn extract_cff_outline(_data: &[u8], _cff: &CffData, _gid: u16) -> Outline {
+    Outline::empty()
+}
 
 fn is_sfnt_magic(magic: &[u8]) -> bool {
     magic == [0x00, 0x01, 0x00, 0x00] || magic == b"OTTO" || magic == b"true" || magic == b"typ1"
@@ -1639,6 +1665,7 @@ fn read_u32_be(data: &[u8], offset: usize) -> FontResult<u32> {
         | (data[offset + 3] as u32))
 }
 
+#[cfg(feature = "cff")]
 fn read_i32_be(data: &[u8], offset: usize) -> FontResult<i32> {
     Ok(read_u32_be(data, offset)? as i32)
 }
