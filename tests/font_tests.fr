@@ -3,7 +3,7 @@
 
 use font::{
     Font, FontCollection, FontError, GlyphId, LayoutOptions, OutlineCommand, SystemFonts,
-    TextAlign, TextLayout, TextStyle, WrapMode, collection_count, rasterize_glyph, rasterize_sdf,
+    TextAlign, TextLayout, TextStyle, WrapMode, rasterize_glyph, rasterize_sdf,
 };
 
 fn push_u16(buf: &mut Vec<u8>, v: u16) {
@@ -290,7 +290,7 @@ fn build_synthetic_ttf(family: &str, include_cjk: bool) -> Vec<u8> {
 #[test]
 fn parse_ttf_metrics_outlines_compound_and_kerning() {
     let bytes = build_synthetic_ttf("FeroTestSans", false);
-    assert_eq!(collection_count(&bytes).unwrap(), 1);
+    assert_eq!(Font::collection_count(&bytes).unwrap(), 1);
     let font = Font::from_bytes(bytes).unwrap();
 
     assert_eq!(font.units_per_em(), 1000);

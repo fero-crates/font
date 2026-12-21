@@ -87,7 +87,7 @@ pub struct Font {
 /// Returns the number of font faces stored in `data`.
 ///
 /// Returns `1` for standalone `.ttf` / `.otf` files, or the face count for `.ttc` collections.
-pub fn collection_count(data: &[u8]) -> FontResult<u32> {
+pub(crate) fn collection_count(data: &[u8]) -> FontResult<u32> {
     if data.len() < 12 {
         return Err(FontError::InvalidFormat(
             "font data shorter than 12-byte header".to_string(),
@@ -150,6 +150,12 @@ pub(crate) fn parse_face_metadata(data: &[u8], index: u32) -> FontResult<FontMet
 }
 
 impl Font {
+    /// Returns the number of font faces stored in `data` (`1` for `.ttf`/`.otf`, or face count for
+    /// `.ttc`).
+    pub fn collection_count(data: &[u8]) -> FontResult<u32> {
+        collection_count(data)
+    }
+
     /// Parses the first font face from TrueType (`.ttf`), OpenType (`.otf`), or `.ttc` bytes.
     pub fn from_bytes(data: Vec<u8>) -> FontResult<Font> {
         Font::from_collection(data, 0)

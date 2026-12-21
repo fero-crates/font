@@ -57,15 +57,15 @@ pub enum OutlineCommand {
 
 /// A directed 2D line segment used internally by the analytic rasterizer and SDF generator.
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub struct Segment {
+pub(crate) struct Segment {
     /// Start X.
-    pub x0: f32,
+    pub(crate) x0: f32,
     /// Start Y.
-    pub y0: f32,
+    pub(crate) y0: f32,
     /// End X.
-    pub x1: f32,
+    pub(crate) x1: f32,
     /// End Y.
-    pub y1: f32,
+    pub(crate) y1: f32,
 }
 
 /// Vector outline of a single glyph in font units (Y-up).
@@ -143,7 +143,7 @@ impl Outline {
     ///
     /// Curves are adaptively subdivided until their midpoint deviation is below `tolerance`
     /// (in pixels, typically `0.15`).
-    pub fn flatten_y_down(
+    pub(crate) fn flatten_y_down(
         &self,
         scale: f32,
         offset_x: f32,

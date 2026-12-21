@@ -33,7 +33,7 @@ pub use layout::{
     CursorPosition, FontCollection, FontId, LayoutLine, LayoutOptions, PositionedGlyph,
     SelectionRect, TextAlign, TextLayout, TextStyle, WrapMode,
 };
-pub use outline::{Bounds, Outline, OutlineCommand, Segment};
-pub use parser::{Font, FontMetadata, GlyphId, LineMetrics, collection_count};
+pub use outline::{Bounds, Outline, OutlineCommand};
+pub use parser::{Font, FontMetadata, GlyphId, LineMetrics};
 pub use raster::{GlyphMetrics, RasterizedGlyph, rasterize_glyph, rasterize_sdf};
 pub use system::{SystemFontInfo, SystemFonts};
