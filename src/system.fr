@@ -49,10 +49,10 @@ impl SystemFonts {
     }
 
     /// Scans a custom list of directories for `.ttf`, `.otf`, and `.ttc` files.
-    pub fn scan_dirs(dirs: &[&str]) -> SystemFonts {
+    pub fn scan_dirs<P: AsRef<Path>>(dirs: &[P]) -> SystemFonts {
         let mut faces = Vec::new();
         for dir in dirs.iter() {
-            scan_dir_recursive(Path::new(dir), 0, &mut faces);
+            scan_dir_recursive(dir.as_ref(), 0, &mut faces);
         }
         SystemFonts { faces }
     }

@@ -459,3 +459,29 @@ fn system_fonts_discovery_and_real_font_rasterize() {
         assert!(r.bitmap.iter().any(|&v| v > 128));
     }
 }
+
+#[test]
+fn load_font_from_file_accepts_str_path_and_pathbuf() {
+    let dir = std::env::temp_dir().join(format!("fero_font_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let file_path = dir.join("synthetic.ttf");
+    let bytes = build_synthetic_ttf("FileTest", false);
+    std::fs::write(&file_path, &bytes).unwrap();
+
+    // &str, &Path, and PathBuf all work with Font::from_file / from_file_index / push_file
+    let f_str = Font::from_file(file_path.to_str().unwrap()).unwrap();
+    let f_path = Font::from_file(file_path.as_path()).unwrap();
+    let f_buf = Font::from_file_index(file_path.clone(), 0).unwrap();
+    assert_eq!(f_str.metadata().family, "FileTest");
+    assert_eq!(f_path.metadata().family, "FileTest");
+    assert_eq!(f_buf.metadata().family, "FileTest");
+
+    let mut collection = FontCollection::new();
+    let id = collection.push_file(&file_path).unwrap();
+    assert_eq!(collection.get(id).unwrap().metadata().family, "FileTest");
+
+    let scanned = SystemFonts::scan_dirs(&[dir.clone()]);
+    assert!(scanned.faces().iter().any(|f| f.family == "FileTest"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

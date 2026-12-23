@@ -1,6 +1,6 @@
 //! Pure-Fero TrueType (`.ttf`), OpenType/CFF (`.otf`), and TrueType Collection (`.ttc`) parser.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, path::Path};
 
 use crate::{
     error::{FontError, FontResult},
@@ -300,14 +300,16 @@ impl Font {
         })
     }
 
-    /// Loads a font file from disk.
-    pub fn from_file(path: &str) -> FontResult<Font> {
+    /// Loads a font file (`.ttf`, `.otf`, or `.ttc`) from disk.
+    pub fn from_file<P: AsRef<Path>>(path: P) -> FontResult<Font> {
         Font::from_file_index(path, 0)
     }
 
     /// Loads face `index` from a font file (`.ttf`, `.otf`, or `.ttc`) on disk.
-    pub fn from_file_index(path: &str, index: u32) -> FontResult<Font> {
-        let bytes = std::fs::read(path).map_err(|e| FontError::Io(format!("{}: {}", path, e)))?;
+    pub fn from_file_index<P: AsRef<Path>>(path: P, index: u32) -> FontResult<Font> {
+        let p = path.as_ref();
+        let bytes =
+            std::fs::read(p).map_err(|e| FontError::Io(format!("{}: {}", p.display(), e)))?;
         Font::from_collection(bytes, index)
     }
 

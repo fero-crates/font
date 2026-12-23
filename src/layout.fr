@@ -1,6 +1,11 @@
 //! Multi-font fallback, word/CJK line wrapping, alignment, and cursor hit-testing.
 
-use crate::parser::{Font, GlyphId, LineMetrics};
+use std::path::Path;
+
+use crate::{
+    error::FontResult,
+    parser::{Font, GlyphId, LineMetrics},
+};
 
 /// Index identifying a font inside a [`FontCollection`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -28,6 +33,19 @@ impl FontCollection {
         let id = FontId(self.fonts.len());
         self.fonts.push(font);
         id
+    }
+
+    /// Loads a font file from disk, appends it to the fallback chain, and returns its [`FontId`].
+    pub fn push_file<P: AsRef<Path>>(&mut self, path: P) -> FontResult<FontId> {
+        let font = Font::from_file(path)?;
+        Ok(self.push(font))
+    }
+
+    /// Loads face `index` from a font file on disk, appends it to the fallback chain, and returns
+    /// its [`FontId`].
+    pub fn push_file_index<P: AsRef<Path>>(&mut self, path: P, index: u32) -> FontResult<FontId> {
+        let font = Font::from_file_index(path, index)?;
+        Ok(self.push(font))
     }
 
     /// Returns the number of loaded fonts in the collection.
