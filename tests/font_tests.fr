@@ -3,7 +3,7 @@
 
 use font::{
     Font, FontCollection, FontError, GlyphId, LayoutOptions, OutlineCommand, SystemFonts,
-    TextAlign, TextLayout, TextStyle, WrapMode, rasterize_glyph, rasterize_sdf,
+    TextAlign, TextLayout, TextStyle, WrapMode,
 };
 
 fn push_u16(buf: &mut Vec<u8>, v: u16) {
@@ -338,7 +338,7 @@ fn analytic_rasterizer_coverage_subpixel_and_sdf() {
     let font = Font::from_bytes(build_synthetic_ttf("FeroRaster", false)).unwrap();
 
     // Solid box 'A' ([50..650] x [0..700]) at 20px -> [1..13] x [0..14] = 12x14 solid pixels
-    let r_a = rasterize_glyph(&font, font.lookup_glyph('A'), 20.0, 0.0);
+    let r_a = font.rasterize_glyph(font.lookup_glyph('A'), 20.0, 0.0);
     assert_eq!(r_a.metrics.width, 12);
     assert_eq!(r_a.metrics.height, 14);
     assert_eq!(r_a.bitmap.len(), 12 * 14);
@@ -346,7 +346,7 @@ fn analytic_rasterizer_coverage_subpixel_and_sdf() {
     assert_eq!(r_a.bitmap[7 * 12 + 6], 255);
 
     // Subpixel shift 0.5px widens box by 1px with ~50% coverage on left & right edge columns!
-    let r_sub = rasterize_glyph(&font, font.lookup_glyph('A'), 20.0, 0.5);
+    let r_sub = font.rasterize_glyph(font.lookup_glyph('A'), 20.0, 0.5);
     assert_eq!(r_sub.metrics.width, 13);
     let left_edge = r_sub.bitmap[7 * 13];
     let right_edge = r_sub.bitmap[7 * 13 + 12];
@@ -354,7 +354,7 @@ fn analytic_rasterizer_coverage_subpixel_and_sdf() {
     assert!(right_edge >= 120 && right_edge <= 135, "right={}", right_edge);
 
     // Curved glyph 'O' has both interior (255) and anti-aliased edge pixels (0 < cov < 255)
-    let r_o = rasterize_glyph(&font, font.lookup_glyph('O'), 32.0, 0.0);
+    let r_o = font.rasterize_glyph(font.lookup_glyph('O'), 32.0, 0.0);
     let w = r_o.metrics.width as usize;
     let h = r_o.metrics.height as usize;
     assert_eq!(r_o.bitmap[(h / 2) * w + (w / 2)], 255);
@@ -362,7 +362,7 @@ fn analytic_rasterizer_coverage_subpixel_and_sdf() {
     assert!(has_aa, "expected anti-aliased edge pixels on curved glyph O");
 
     // SDF rasterization: center > 200 (deep inside), corner < 50 (far outside), edge around 128
-    let sdf = rasterize_sdf(&font, font.lookup_glyph('A'), 20.0, 4);
+    let sdf = font.rasterize_sdf(font.lookup_glyph('A'), 20.0, 4);
     let sw = sdf.metrics.width as usize;
     let sh = sdf.metrics.height as usize;
     assert_eq!(sw, 20);
@@ -454,7 +454,7 @@ fn system_fonts_discovery_and_real_font_rasterize() {
     if let Ok(font) = sys.load_default_sans() {
         let g = font.lookup_glyph('g');
         assert_ne!(g, GlyphId(0));
-        let r = rasterize_glyph(&font, g, 24.0, 0.0);
+        let r = font.rasterize_glyph(g, 24.0, 0.0);
         assert!(r.metrics.width > 0 && r.metrics.height > 0);
         assert!(r.bitmap.iter().any(|&v| v > 128));
     }

@@ -7,16 +7,13 @@
 //!
 //! # Quick Start
 //!
-//! ```fero
-//! use font::{Bounds, Outline, OutlineCommand};
+//! ```fero,no_run
+//! use font::Font;
 //!
-//! let mut outline = Outline::empty();
-//! outline.commands.push(OutlineCommand::MoveTo(0.0, 0.0));
-//! outline.commands.push(OutlineCommand::LineTo(100.0, 0.0));
-//! outline.commands.push(OutlineCommand::LineTo(50.0, 100.0));
-//! outline.commands.push(OutlineCommand::Close);
-//! outline.recompute_bounds();
-//! assert_eq!(outline.bounds, Bounds::new(0.0, 0.0, 100.0, 100.0));
+//! let font = Font::from_file("/path/to/font.ttf").unwrap();
+//! let glyph = font.lookup_glyph('A');
+//! let raster = font.rasterize_glyph(glyph, 24.0, 0.0);
+//! assert!(raster.metrics.width > 0);
 //! ```
 
 #![deny(missing_docs)]
@@ -38,8 +35,6 @@ pub use layout::{
 };
 pub use outline::{Bounds, Outline, OutlineCommand};
 pub use parser::{Font, FontMetadata, GlyphId, LineMetrics};
-#[cfg(feature = "sdf")]
-pub use raster::rasterize_sdf;
-pub use raster::{GlyphMetrics, RasterizedGlyph, rasterize_glyph};
+pub use raster::{GlyphMetrics, RasterizedGlyph};
 #[cfg(feature = "system")]
 pub use system::{SystemFontInfo, SystemFonts};

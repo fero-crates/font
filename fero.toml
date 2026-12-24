@@ -1,6 +1,6 @@
 [package]
 name = "font"
-version = "0.2.2"
+version = "0.3.0"
 description = "Pure-Fero TrueType/OpenType/TTC font parser, analytic anti-aliased & SDF rasterizer, system font discovery, and text layout engine"
 license = "MIT"
 repository = "https://github.com/fero-crates/font"

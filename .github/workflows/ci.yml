@@ -40,8 +40,8 @@ jobs:
       - name: Build benchmarks
         run: fero bench --no-run --check -D warnings
 
-      - name: Check documentation coverage
-        run: fero doc --show-coverage --show-missing
+      - name: Check documentation
+        run: fero doc --no-deps --all-features -D warnings --show-coverage --show-missing
 
       - name: Cross-target check
         if: runner.os == 'Linux'
