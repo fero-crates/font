@@ -1,6 +1,6 @@
 //! Error types returned by font parsing, rasterization, and discovery APIs.
 
-use std::fmt;
+use std::{error, fmt};
 
 /// Result alias using [`FontError`].
 pub type FontResult<T> = Result<T, FontError>;
@@ -45,3 +45,5 @@ impl fmt::Display for FontError {
         }
     }
 }
+
+impl error::Error for FontError {}

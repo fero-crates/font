@@ -5,6 +5,15 @@
 //! from GPU backends so it works identically for GPU text rendering (`text` crate), CPU software
 //! blitting (`image` crate), and headless servers.
 //!
+//! # Feature Flags
+//!
+//! - `cff` *(default)*: OpenType `.otf` / CFF1 Type 2 CharString outlines (including CID-keyed
+//!   `FDArray`/`FDSelect` fonts).
+//! - `sdf` *(default)*: Signed Distance Field bitmap generator ([`Font::rasterize_sdf`]).
+//! - `layout` *(default)*: Multi-font fallback, wrapping, alignment, and cursor hit-testing
+//!   ([`TextLayout`], [`FontCollection`]).
+//! - `system` *(default)*: Cross-platform OS font directory scanning ([`SystemFonts`]).
+//!
 //! # Quick Start
 //!
 //! ```fero,no_run
@@ -18,6 +27,8 @@
 
 #![deny(missing_docs)]
 
+#[cfg(feature = "cff")]
+mod cff;
 mod error;
 #[cfg(feature = "layout")]
 mod layout;

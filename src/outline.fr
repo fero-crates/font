@@ -1,6 +1,17 @@
 //! Vector glyph outlines and curve flattening utilities.
 
 /// Axis-aligned bounding box in font or pixel coordinates.
+///
+/// # Examples
+///
+/// ```fero
+/// use font::Bounds;
+///
+/// let b = Bounds::new(10.0, -20.0, 110.0, 80.0);
+/// assert_eq!(b.width(), 100.0);
+/// assert_eq!(b.height(), 100.0);
+/// assert!(!b.is_empty());
+/// ```
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct Bounds {
     /// Minimum X coordinate.
@@ -92,6 +103,20 @@ impl Outline {
     }
 
     /// Recomputes `self.bounds` from all coordinates in `self.commands`.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use font::{Outline, OutlineCommand};
+    ///
+    /// let mut outline = Outline::empty();
+    /// outline.commands.push(OutlineCommand::MoveTo(0.0, 0.0));
+    /// outline.commands.push(OutlineCommand::LineTo(50.0, 100.0));
+    /// outline.commands.push(OutlineCommand::Close);
+    /// outline.recompute_bounds();
+    /// assert_eq!(outline.bounds.width(), 50.0);
+    /// assert_eq!(outline.bounds.height(), 100.0);
+    /// ```
     pub fn recompute_bounds(&mut self) {
         let mut has_pt = false;
         let mut xmin = f32::INFINITY;

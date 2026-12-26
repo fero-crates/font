@@ -36,6 +36,19 @@ impl Font {
     ///
     /// `subpixel_x` shifts the glyph horizontally by a fractional pixel in `[0.0, 1.0)` (useful for
     /// crisp 1/4-pixel subpixel positioning in high-density UI text).
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use font::Font;
+    ///
+    /// let font = Font::from_file("/path/to/font.ttf").unwrap();
+    /// let raster = font.rasterize_glyph(font.lookup_glyph('A'), 24.0, 0.25);
+    /// assert_eq!(
+    ///     raster.bitmap.len(),
+    ///     (raster.metrics.width * raster.metrics.height) as usize
+    /// );
+    /// ```
     pub fn rasterize_glyph(
         &self,
         glyph: GlyphId,
@@ -115,6 +128,16 @@ impl Font {
     /// `spread` specifies the padding in pixels around the glyph where the signed distance ramps
     /// smoothly from `0` (outside by `>= spread`) through `128` (exact contour edge) to `255`
     /// (inside by `>= spread`).
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use font::Font;
+    ///
+    /// let font = Font::from_file("/path/to/font.ttf").unwrap();
+    /// let sdf = font.rasterize_sdf(font.lookup_glyph('A'), 32.0, 4);
+    /// assert!(sdf.metrics.width > 0);
+    /// ```
     #[cfg(feature = "sdf")]
     pub fn rasterize_sdf(&self, glyph: GlyphId, px_size: f32, spread: u32) -> RasterizedGlyph {
         let advance_width = self.advance_width(glyph, px_size);

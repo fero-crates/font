@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::{
     error::{FontError, FontResult},
-    parser::{Font, collection_count, parse_face_metadata},
+    parser::{Font, parse_file_metadata},
 };
 
 /// Metadata describing an installed OS font face discovered by [`SystemFonts::scan`].
@@ -39,6 +39,19 @@ impl SystemFonts {
     /// - **Windows**: `C:\Windows\Fonts`, `%LOCALAPPDATA%\Microsoft\Windows\Fonts`
     /// - **Linux/Unix**: `/usr/share/fonts`, `/usr/local/share/fonts`, `~/.local/share/fonts`,
     ///   `~/.fonts`
+    /// - **Web (`js-wasm32`)**: returns an empty index.
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use font::SystemFonts;
+    ///
+    /// let sys = SystemFonts::scan();
+    /// if let Ok(sans) = sys.load_default_sans() {
+    ///     let glyph = sans.rasterize_glyph(sans.lookup_glyph('A'), 24.0, 0.0);
+    ///     assert!(glyph.metrics.width > 0);
+    /// }
+    /// ```
     pub fn scan() -> SystemFonts {
         let dirs = default_font_dirs();
         let mut faces = Vec::new();
@@ -208,7 +221,16 @@ fn default_font_dirs() -> Vec<String> {
     dirs
 }
 
-#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+#[cfg(target_arch = "wasm32")]
+fn default_font_dirs() -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "macos"),
+    not(target_os = "windows")
+))]
 fn default_font_dirs() -> Vec<String> {
     let mut dirs = vec![
         "/usr/share/fonts".to_string(),
@@ -244,30 +266,27 @@ fn scan_dir_recursive(dir: &Path, depth: u32, out: &mut Vec<SystemFontInfo>) {
         let Some(path_str) = path.to_str() else {
             continue;
         };
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(faces) = parse_file_metadata(&path) else {
             continue;
         };
-        let count = collection_count(&bytes).unwrap_or(0).min(16);
-        for idx in 0..count {
-            if let Ok(m) = parse_face_metadata(&bytes, idx) {
-                let family = if m.family.is_empty() {
-                    path.file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("Unknown")
-                        .to_string()
-                } else {
-                    m.family
-                };
-                out.push(SystemFontInfo {
-                    path: path_str.to_string(),
-                    index: idx,
-                    family,
-                    subfamily: m.subfamily,
-                    weight: m.weight,
-                    is_italic: m.is_italic,
-                    is_monospace: m.is_monospace,
-                });
-            }
+        for (idx, m) in faces {
+            let family = if m.family.is_empty() {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Unknown")
+                    .to_string()
+            } else {
+                m.family
+            };
+            out.push(SystemFontInfo {
+                path: path_str.to_string(),
+                index: idx,
+                family,
+                subfamily: m.subfamily,
+                weight: m.weight,
+                is_italic: m.is_italic,
+                is_monospace: m.is_monospace,
+            });
         }
     }
 }

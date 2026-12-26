@@ -1,0 +1,810 @@
+//! OpenType CFF1 / Type 2 CharString parser and outline extractor.
+
+use crate::{
+    error::{FontError, FontResult},
+    outline::{Outline, OutlineCommand},
+    parser::{TableSlice, read_i32_be, read_u16_be},
+};
+
+#[derive(Clone)]
+enum FdSelect {
+    Format0(Vec<u8>),
+    Format3 {
+        ranges: Vec<(u16, u8)>,
+        sentinel: u16,
+    },
+}
+
+impl FdSelect {
+    fn lookup(&self, gid: u16) -> Option<usize> {
+        match self {
+            FdSelect::Format0(fds) => fds.get(gid as usize).map(|&fd| fd as usize),
+            FdSelect::Format3 { ranges, sentinel } => {
+                if ranges.is_empty() || gid >= *sentinel {
+                    return None;
+                }
+                let mut lo = 0usize;
+                let mut hi = ranges.len();
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if ranges[mid].0 <= gid {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if lo == 0 {
+                    None
+                } else {
+                    Some(ranges[lo - 1].1 as usize)
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct CffData {
+    global_subrs: Vec<(usize, usize)>,
+    local_subrs: Vec<(usize, usize)>,
+    fd_local_subrs: Vec<Vec<(usize, usize)>>,
+    fd_select: Option<FdSelect>,
+    charstrings: Vec<(usize, usize)>,
+    font_matrix_scale: f32,
+}
+
+impl CffData {
+    fn local_subrs_for(&self, gid: u16) -> &[(usize, usize)] {
+        if let Some(ref sel) = self.fd_select {
+            if let Some(fd) = sel.lookup(gid) {
+                if let Some(subs) = self.fd_local_subrs.get(fd) {
+                    return subs.as_slice();
+                }
+            }
+            return &[];
+        }
+        self.local_subrs.as_slice()
+    }
+}
+
+fn dict_offset(val: f32, max_len: usize) -> Option<usize> {
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let v = val as u64;
+    if v > (max_len as u64) {
+        return None;
+    }
+    Some(v as usize)
+}
+
+fn parse_cff_index(
+    data: &[u8],
+    offset: usize,
+    table_end: usize,
+) -> Option<(Vec<(usize, usize)>, usize)> {
+    if offset.checked_add(2)? > table_end {
+        return None;
+    }
+    let count = read_u16_be(data, offset).ok()? as usize;
+    if count == 0 {
+        return Some((Vec::new(), offset + 2));
+    }
+    if offset.checked_add(3)? > table_end {
+        return None;
+    }
+    let off_size = data[offset + 2] as usize;
+    if off_size == 0 || off_size > 4 {
+        return None;
+    }
+    let offs_start = offset + 3;
+    let offs_bytes = count.checked_add(1)?.checked_mul(off_size)?;
+    let offs_end = offs_start.checked_add(offs_bytes)?;
+    if offs_end > table_end {
+        return None;
+    }
+    let data_base = offs_end - 1;
+    let mut ranges = Vec::with_capacity(count);
+    let mut prev = read_cff_off(data, offs_start, off_size, offs_end)?;
+    if prev == 0 {
+        return None;
+    }
+    for i in 1..=count {
+        let cur = read_cff_off(data, offs_start + i * off_size, off_size, offs_end)?;
+        if cur < prev {
+            return None;
+        }
+        let s = data_base.checked_add(prev)?;
+        let e = data_base.checked_add(cur)?;
+        if e > table_end || e < s {
+            return None;
+        }
+        ranges.push((s, e));
+        prev = cur;
+    }
+    let next_offset = data_base.checked_add(prev)?;
+    if next_offset > table_end {
+        return None;
+    }
+    Some((ranges, next_offset))
+}
+
+fn read_cff_off(data: &[u8], pos: usize, size: usize, limit: usize) -> Option<usize> {
+    if pos.checked_add(size)? > limit {
+        return None;
+    }
+    let mut v = 0usize;
+    for i in 0..size {
+        v = (v << 8) | (data[pos + i] as usize);
+    }
+    Some(v)
+}
+
+fn parse_cff_dict_entries(data: &[u8], start: usize, end: usize) -> Vec<(u16, Vec<f32>)> {
+    let mut entries = Vec::new();
+    let mut stack: Vec<f32> = Vec::new();
+    let mut pos = start;
+    while pos < end {
+        let b0 = data[pos];
+        if b0 <= 21 {
+            pos += 1;
+            let op = if b0 == 12 && pos < end {
+                let b1 = data[pos];
+                pos += 1;
+                0x0c00 | (b1 as u16)
+            } else {
+                b0 as u16
+            };
+            entries.push((op, std::mem::take(&mut stack)));
+        } else if b0 == 28 && pos + 2 < end {
+            let v = ((data[pos + 1] as i8 as i32) << 8) | (data[pos + 2] as i32);
+            stack.push(v as f32);
+            pos += 3;
+        } else if b0 == 29 && pos + 4 < end {
+            let v = read_i32_be(data, pos + 1).unwrap_or(0);
+            stack.push(v as f32);
+            pos += 5;
+        } else if b0 == 30 {
+            let (val, next_pos) = parse_cff_real(data, pos + 1, end);
+            stack.push(val);
+            pos = next_pos;
+        } else if (32..=246).contains(&b0) {
+            stack.push((b0 as i32 - 139) as f32);
+            pos += 1;
+        } else if (247..=250).contains(&b0) && pos + 1 < end {
+            let b1 = data[pos + 1] as i32;
+            stack.push(((b0 as i32 - 247) * 256 + b1 + 108) as f32);
+            pos += 2;
+        } else if (251..=254).contains(&b0) && pos + 1 < end {
+            let b1 = data[pos + 1] as i32;
+            stack.push((-(b0 as i32 - 251) * 256 - b1 - 108) as f32);
+            pos += 2;
+        } else {
+            pos += 1;
+        }
+    }
+    entries
+}
+
+fn parse_cff_real(data: &[u8], mut pos: usize, end: usize) -> (f32, usize) {
+    let mut s = String::new();
+    while pos < end {
+        let byte = data[pos];
+        pos += 1;
+        for shift in [4u8, 0u8] {
+            let nib = (byte >> shift) & 0x0f;
+            match nib {
+                0..=9 => s.push((b'0' + nib) as char),
+                0xa => s.push('.'),
+                0xb => s.push('E'),
+                0xc => s.push_str("E-"),
+                0xe => s.push('-'),
+                0xf => return (s.parse::<f32>().unwrap_or(0.0), pos),
+                _ => {}
+            }
+        }
+    }
+    (s.parse::<f32>().unwrap_or(0.0), pos)
+}
+
+fn parse_private_local_subrs(
+    data: &[u8],
+    base: usize,
+    table_end: usize,
+    private_rel: usize,
+    private_size: usize,
+) -> Vec<(usize, usize)> {
+    if private_rel == 0 || private_size == 0 {
+        return Vec::new();
+    }
+    let Some(p_start) = base.checked_add(private_rel) else {
+        return Vec::new();
+    };
+    let Some(p_end) = p_start.checked_add(private_size) else {
+        return Vec::new();
+    };
+    if p_end > table_end {
+        return Vec::new();
+    }
+    let avail = table_end - p_start;
+    for (op, vals) in parse_cff_dict_entries(data, p_start, p_end) {
+        if op == 19 && !vals.is_empty() {
+            if let Some(subr_rel) = dict_offset(vals[0], avail) {
+                if let Some(subr_off) = p_start.checked_add(subr_rel) {
+                    if let Some((subs, _)) = parse_cff_index(data, subr_off, table_end) {
+                        return subs;
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn parse_fd_select(
+    data: &[u8],
+    offset: usize,
+    table_end: usize,
+    num_glyphs: usize,
+) -> Option<FdSelect> {
+    if offset >= table_end {
+        return None;
+    }
+    match data[offset] {
+        0 => {
+            let start = offset.checked_add(1)?;
+            let end = start.checked_add(num_glyphs)?;
+            if end > table_end {
+                return None;
+            }
+            Some(FdSelect::Format0(data[start..end].to_vec()))
+        }
+        3 => {
+            if offset.checked_add(3)? > table_end {
+                return None;
+            }
+            let n_ranges = read_u16_be(data, offset + 1).ok()? as usize;
+            let ranges_bytes = n_ranges.checked_mul(3)?;
+            let sentinel_off = offset.checked_add(3)?.checked_add(ranges_bytes)?;
+            if sentinel_off.checked_add(2)? > table_end {
+                return None;
+            }
+            let mut ranges = Vec::with_capacity(n_ranges);
+            let mut pos = offset + 3;
+            for _ in 0..n_ranges {
+                let first = read_u16_be(data, pos).ok()?;
+                let fd = data[pos + 2];
+                ranges.push((first, fd));
+                pos += 3;
+            }
+            let sentinel = read_u16_be(data, sentinel_off).ok()?;
+            Some(FdSelect::Format3 { ranges, sentinel })
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_cff_table(data: &[u8], slice: TableSlice) -> FontResult<CffData> {
+    let base = slice.offset;
+    let table_end = base
+        .checked_add(slice.length)
+        .ok_or_else(|| FontError::InvalidFormat("CFF table offset overflow".to_string()))?;
+    if slice.length < 4 || table_end > data.len() {
+        return Err(FontError::InvalidFormat("truncated CFF table".to_string()));
+    }
+    let hdr_size = data[base + 2] as usize;
+    let name_off = base
+        .checked_add(hdr_size)
+        .ok_or_else(|| FontError::InvalidFormat("CFF header size overflow".to_string()))?;
+    if name_off > table_end {
+        return Err(FontError::InvalidFormat(
+            "CFF header size exceeds table length".to_string(),
+        ));
+    }
+
+    let (_, after_names) = parse_cff_index(data, name_off, table_end)
+        .ok_or_else(|| FontError::InvalidFormat("invalid CFF Name INDEX".to_string()))?;
+    let (top_dicts, after_top) = parse_cff_index(data, after_names, table_end)
+        .ok_or_else(|| FontError::InvalidFormat("invalid CFF Top DICT INDEX".to_string()))?;
+    let (_, after_strings) = parse_cff_index(data, after_top, table_end)
+        .ok_or_else(|| FontError::InvalidFormat("invalid CFF String INDEX".to_string()))?;
+    let (global_subrs, _) = parse_cff_index(data, after_strings, table_end)
+        .ok_or_else(|| FontError::InvalidFormat("invalid CFF Global Subr INDEX".to_string()))?;
+
+    let (td_start, td_end) = *top_dicts
+        .first()
+        .ok_or_else(|| FontError::InvalidFormat("empty CFF Top DICT INDEX".to_string()))?;
+    let mut charstrings_rel: Option<usize> = None;
+    let mut private_size = 0usize;
+    let mut private_rel = 0usize;
+    let mut fd_array_rel: Option<usize> = None;
+    let mut fd_select_rel: Option<usize> = None;
+    let mut font_matrix_scale = 1.0f32;
+    for (op, vals) in parse_cff_dict_entries(data, td_start, td_end) {
+        if op == 17 && !vals.is_empty() {
+            charstrings_rel = dict_offset(vals[0], slice.length);
+        } else if op == 18 && vals.len() >= 2 {
+            if let (Some(sz), Some(rel)) = (
+                dict_offset(vals[0], slice.length),
+                dict_offset(vals[1], slice.length),
+            ) {
+                private_size = sz;
+                private_rel = rel;
+            }
+        } else if op == 0x0c07 && !vals.is_empty() && vals[0].is_finite() && vals[0] > 0.0 {
+            // FontMatrix default is 0.001 (1000 UPM)
+            font_matrix_scale = vals[0] * 1000.0;
+        } else if op == 0x0c24 && !vals.is_empty() {
+            fd_array_rel = dict_offset(vals[0], slice.length);
+        } else if op == 0x0c25 && !vals.is_empty() {
+            fd_select_rel = dict_offset(vals[0], slice.length);
+        }
+    }
+
+    let cs_rel = charstrings_rel.filter(|&r| r > 0).ok_or_else(|| {
+        FontError::InvalidFormat("CFF Top DICT missing valid CharStrings offset".to_string())
+    })?;
+    let charstrings_offset = base
+        .checked_add(cs_rel)
+        .ok_or_else(|| FontError::InvalidFormat("CFF CharStrings offset overflow".to_string()))?;
+    let (charstrings, _) = parse_cff_index(data, charstrings_offset, table_end)
+        .ok_or_else(|| FontError::InvalidFormat("invalid CFF CharStrings INDEX".to_string()))?;
+
+    let local_subrs = parse_private_local_subrs(data, base, table_end, private_rel, private_size);
+
+    let mut fd_local_subrs = Vec::new();
+    let mut fd_select = None;
+    if let (Some(fda_rel), Some(fds_rel)) = (fd_array_rel, fd_select_rel) {
+        if fda_rel > 0 && fds_rel > 0 {
+            if let (Some(fda_off), Some(fds_off)) =
+                (base.checked_add(fda_rel), base.checked_add(fds_rel))
+            {
+                if let Some((font_dicts, _)) = parse_cff_index(data, fda_off, table_end) {
+                    for &(fd_start, fd_end) in font_dicts.iter() {
+                        let mut fd_priv_size = 0usize;
+                        let mut fd_priv_rel = 0usize;
+                        for (op, vals) in parse_cff_dict_entries(data, fd_start, fd_end) {
+                            if op == 18 && vals.len() >= 2 {
+                                if let (Some(sz), Some(rel)) = (
+                                    dict_offset(vals[0], slice.length),
+                                    dict_offset(vals[1], slice.length),
+                                ) {
+                                    fd_priv_size = sz;
+                                    fd_priv_rel = rel;
+                                }
+                            }
+                        }
+                        fd_local_subrs.push(parse_private_local_subrs(
+                            data,
+                            base,
+                            table_end,
+                            fd_priv_rel,
+                            fd_priv_size,
+                        ));
+                    }
+                    fd_select = parse_fd_select(data, fds_off, table_end, charstrings.len());
+                }
+            }
+        }
+    }
+
+    Ok(CffData {
+        global_subrs,
+        local_subrs,
+        fd_local_subrs,
+        fd_select,
+        charstrings,
+        font_matrix_scale,
+    })
+}
+
+struct CffVm<'a> {
+    data: &'a [u8],
+    global_subrs: &'a [(usize, usize)],
+    local_subrs: &'a [(usize, usize)],
+    font_matrix_scale: f32,
+    stack: Vec<f32>,
+    x: f32,
+    y: f32,
+    open: bool,
+    has_width: bool,
+    stem_count: usize,
+    out: Outline,
+}
+
+impl<'a> CffVm<'a> {
+    fn bias(count: usize) -> i32 {
+        if count < 1240 {
+            107
+        } else if count < 33900 {
+            1131
+        } else {
+            32768
+        }
+    }
+
+    fn push_move(&mut self, dx: f32, dy: f32) {
+        if self.open {
+            self.out.commands.push(OutlineCommand::Close);
+        }
+        self.x += dx;
+        self.y += dy;
+        let s = self.font_matrix_scale;
+        self.out
+            .commands
+            .push(OutlineCommand::MoveTo(self.x * s, self.y * s));
+        self.open = true;
+    }
+
+    fn push_line(&mut self, dx: f32, dy: f32) {
+        self.x += dx;
+        self.y += dy;
+        let s = self.font_matrix_scale;
+        self.out
+            .commands
+            .push(OutlineCommand::LineTo(self.x * s, self.y * s));
+    }
+
+    fn push_curve(&mut self, dx1: f32, dy1: f32, dx2: f32, dy2: f32, dx3: f32, dy3: f32) {
+        let s = self.font_matrix_scale;
+        let c1x = self.x + dx1;
+        let c1y = self.y + dy1;
+        let c2x = c1x + dx2;
+        let c2y = c1y + dy2;
+        self.x = c2x + dx3;
+        self.y = c2y + dy3;
+        self.out.commands.push(OutlineCommand::CurveTo(
+            c1x * s,
+            c1y * s,
+            c2x * s,
+            c2y * s,
+            self.x * s,
+            self.y * s,
+        ));
+    }
+
+    fn strip_optional_width(&mut self, odd_has_width: bool) {
+        if !self.has_width {
+            self.has_width = true;
+            let is_odd = (self.stack.len() & 1) == 1;
+            if is_odd == odd_has_width && !self.stack.is_empty() {
+                self.stack.remove(0);
+            }
+        }
+    }
+
+    fn run(&mut self, start: usize, end: usize, depth: u32) {
+        if depth > 12 {
+            return;
+        }
+        let mut pos = start;
+        while pos < end {
+            let b0 = self.data[pos];
+            pos += 1;
+            match b0 {
+                1 | 3 | 18 | 23 => {
+                    // hstem / vstem / hstemhm / vstemhm
+                    self.strip_optional_width(true);
+                    self.stem_count += self.stack.len() / 2;
+                    self.stack.clear();
+                }
+                4 => {
+                    // vmoveto
+                    self.strip_optional_width(false);
+                    if let Some(&dy) = self.stack.first() {
+                        self.push_move(0.0, dy);
+                    }
+                    self.stack.clear();
+                }
+                5 => {
+                    // rlineto
+                    let args = std::mem::take(&mut self.stack);
+                    let mut i = 0;
+                    while i + 1 < args.len() {
+                        self.push_line(args[i], args[i + 1]);
+                        i += 2;
+                    }
+                }
+                6 => {
+                    // hlineto
+                    let args = std::mem::take(&mut self.stack);
+                    let mut horiz = true;
+                    for &v in args.iter() {
+                        if horiz {
+                            self.push_line(v, 0.0);
+                        } else {
+                            self.push_line(0.0, v);
+                        }
+                        horiz = !horiz;
+                    }
+                }
+                7 => {
+                    // vlineto
+                    let args = std::mem::take(&mut self.stack);
+                    let mut horiz = false;
+                    for &v in args.iter() {
+                        if horiz {
+                            self.push_line(v, 0.0);
+                        } else {
+                            self.push_line(0.0, v);
+                        }
+                        horiz = !horiz;
+                    }
+                }
+                8 => {
+                    // rrcurveto
+                    let args = std::mem::take(&mut self.stack);
+                    let mut i = 0;
+                    while i + 5 < args.len() {
+                        self.push_curve(
+                            args[i],
+                            args[i + 1],
+                            args[i + 2],
+                            args[i + 3],
+                            args[i + 4],
+                            args[i + 5],
+                        );
+                        i += 6;
+                    }
+                }
+                10 => {
+                    // callsubr
+                    if let Some(v) = self.stack.pop() {
+                        let idx = (v as i32) + CffVm::bias(self.local_subrs.len());
+                        if idx >= 0 && (idx as usize) < self.local_subrs.len() {
+                            let (ss, se) = self.local_subrs[idx as usize];
+                            self.run(ss, se, depth + 1);
+                        }
+                    }
+                }
+                11 => return, // return
+                12 => {
+                    if pos < end {
+                        let op2 = self.data[pos];
+                        pos += 1;
+                        if op2 == 35 && self.stack.len() >= 13 {
+                            // flex
+                            let a = std::mem::take(&mut self.stack);
+                            self.push_curve(a[0], a[1], a[2], a[3], a[4], a[5]);
+                            self.push_curve(a[6], a[7], a[8], a[9], a[10], a[11]);
+                        } else if op2 == 34 && self.stack.len() >= 7 {
+                            // hflex
+                            let a = std::mem::take(&mut self.stack);
+                            self.push_curve(a[0], 0.0, a[1], a[2], a[3], 0.0);
+                            self.push_curve(a[4], 0.0, a[5], -a[2], a[6], 0.0);
+                        } else {
+                            self.stack.clear();
+                        }
+                    }
+                }
+                14 => {
+                    // endchar
+                    if self.open {
+                        self.out.commands.push(OutlineCommand::Close);
+                        self.open = false;
+                    }
+                    self.stack.clear();
+                    return;
+                }
+                19 | 20 => {
+                    // hintmask / cntrmask
+                    self.strip_optional_width(true);
+                    self.stem_count += self.stack.len() / 2;
+                    self.stack.clear();
+                    let mask_bytes = (self.stem_count + 7) / 8;
+                    pos = (pos + mask_bytes).min(end);
+                }
+                21 => {
+                    // rmoveto
+                    self.strip_optional_width(true);
+                    if self.stack.len() >= 2 {
+                        let dx = self.stack[0];
+                        let dy = self.stack[1];
+                        self.push_move(dx, dy);
+                    }
+                    self.stack.clear();
+                }
+                22 => {
+                    // hmoveto
+                    self.strip_optional_width(false);
+                    if let Some(&dx) = self.stack.first() {
+                        self.push_move(dx, 0.0);
+                    }
+                    self.stack.clear();
+                }
+                24 => {
+                    // rcurveline
+                    let args = std::mem::take(&mut self.stack);
+                    let mut i = 0;
+                    while i + 7 < args.len() {
+                        self.push_curve(
+                            args[i],
+                            args[i + 1],
+                            args[i + 2],
+                            args[i + 3],
+                            args[i + 4],
+                            args[i + 5],
+                        );
+                        i += 6;
+                    }
+                    if i + 1 < args.len() {
+                        self.push_line(args[i], args[i + 1]);
+                    }
+                }
+                25 => {
+                    // rlinecurve
+                    let args = std::mem::take(&mut self.stack);
+                    let mut i = 0;
+                    while i + 7 < args.len() {
+                        self.push_line(args[i], args[i + 1]);
+                        i += 2;
+                    }
+                    if i + 5 < args.len() {
+                        self.push_curve(
+                            args[i],
+                            args[i + 1],
+                            args[i + 2],
+                            args[i + 3],
+                            args[i + 4],
+                            args[i + 5],
+                        );
+                    }
+                }
+                26 => {
+                    // vvcurveto
+                    let args = std::mem::take(&mut self.stack);
+                    let mut i = 0;
+                    let mut dx1 = 0.0;
+                    if (args.len() & 1) == 1 {
+                        dx1 = args[0];
+                        i = 1;
+                    }
+                    while i + 3 < args.len() {
+                        self.push_curve(dx1, args[i], args[i + 1], args[i + 2], 0.0, args[i + 3]);
+                        dx1 = 0.0;
+                        i += 4;
+                    }
+                }
+                27 => {
+                    // hhcurveto
+                    let args = std::mem::take(&mut self.stack);
+                    let mut i = 0;
+                    let mut dy1 = 0.0;
+                    if (args.len() & 1) == 1 {
+                        dy1 = args[0];
+                        i = 1;
+                    }
+                    while i + 3 < args.len() {
+                        self.push_curve(args[i], dy1, args[i + 1], args[i + 2], args[i + 3], 0.0);
+                        dy1 = 0.0;
+                        i += 4;
+                    }
+                }
+                28 => {
+                    if pos + 2 <= end {
+                        let v = ((self.data[pos] as i8 as i32) << 8) | (self.data[pos + 1] as i32);
+                        self.stack.push(v as f32);
+                        pos += 2;
+                    }
+                }
+                29 => {
+                    // callgsubr
+                    if let Some(v) = self.stack.pop() {
+                        let idx = (v as i32) + CffVm::bias(self.global_subrs.len());
+                        if idx >= 0 && (idx as usize) < self.global_subrs.len() {
+                            let (ss, se) = self.global_subrs[idx as usize];
+                            self.run(ss, se, depth + 1);
+                        }
+                    }
+                }
+                30 => {
+                    // vhcurveto
+                    let args = std::mem::take(&mut self.stack);
+                    let mut i = 0;
+                    let mut vert = true;
+                    while i + 3 < args.len() {
+                        let rem = args.len() - i;
+                        let extra = if rem == 5 { args[i + 4] } else { 0.0 };
+                        if vert {
+                            self.push_curve(
+                                0.0,
+                                args[i],
+                                args[i + 1],
+                                args[i + 2],
+                                args[i + 3],
+                                extra,
+                            );
+                        } else {
+                            self.push_curve(
+                                args[i],
+                                0.0,
+                                args[i + 1],
+                                args[i + 2],
+                                extra,
+                                args[i + 3],
+                            );
+                        }
+                        i += if rem == 5 { 5 } else { 4 };
+                        vert = !vert;
+                    }
+                }
+                31 => {
+                    // hvcurveto
+                    let args = std::mem::take(&mut self.stack);
+                    let mut i = 0;
+                    let mut horiz = true;
+                    while i + 3 < args.len() {
+                        let rem = args.len() - i;
+                        let extra = if rem == 5 { args[i + 4] } else { 0.0 };
+                        if horiz {
+                            self.push_curve(
+                                args[i],
+                                0.0,
+                                args[i + 1],
+                                args[i + 2],
+                                extra,
+                                args[i + 3],
+                            );
+                        } else {
+                            self.push_curve(
+                                0.0,
+                                args[i],
+                                args[i + 1],
+                                args[i + 2],
+                                args[i + 3],
+                                extra,
+                            );
+                        }
+                        i += if rem == 5 { 5 } else { 4 };
+                        horiz = !horiz;
+                    }
+                }
+                32..=246 => self.stack.push((b0 as i32 - 139) as f32),
+                247..=250 => {
+                    if pos < end {
+                        let b1 = self.data[pos] as i32;
+                        pos += 1;
+                        self.stack.push(((b0 as i32 - 247) * 256 + b1 + 108) as f32);
+                    }
+                }
+                251..=254 => {
+                    if pos < end {
+                        let b1 = self.data[pos] as i32;
+                        pos += 1;
+                        self.stack
+                            .push((-(b0 as i32 - 251) * 256 - b1 - 108) as f32);
+                    }
+                }
+                255 => {
+                    if pos + 4 <= end {
+                        let v = read_i32_be(self.data, pos).unwrap_or(0);
+                        pos += 4;
+                        self.stack.push((v as f32) / 65536.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+pub(crate) fn extract_cff_outline(data: &[u8], cff: &CffData, gid: u16) -> Outline {
+    let Some(&(start, end)) = cff.charstrings.get(gid as usize) else {
+        return Outline::empty();
+    };
+    let mut vm = CffVm {
+        data,
+        global_subrs: cff.global_subrs.as_slice(),
+        local_subrs: cff.local_subrs_for(gid),
+        font_matrix_scale: cff.font_matrix_scale,
+        stack: Vec::new(),
+        x: 0.0,
+        y: 0.0,
+        open: false,
+        has_width: false,
+        stem_count: 0,
+        out: Outline::empty(),
+    };
+    vm.run(start, end, 0);
+    vm.out
+}

@@ -34,11 +34,18 @@ jobs:
         if: runner.os != 'Windows'
         run: fero fmt --check
 
-      - name: Run tests with lint checks
+      - name: Check all targets
+        run: fero check --all-targets -D warnings
+
+      - name: Run tests with feature matrix
         run: |
           fero test --check -D warnings
-          fero check --no-default-features -D warnings
-          fero check --no-default-features -F layout -D warnings
+          fero test --no-default-features --check -D warnings
+          fero test --no-default-features -F cff --check -D warnings
+          fero test --no-default-features -F sdf --check -D warnings
+          fero test --no-default-features -F layout --check -D warnings
+          fero test --no-default-features -F system --check -D warnings
+          fero test --all-features --check -D warnings
 
       - name: Build benchmarks
         run: fero bench --no-run --check -D warnings

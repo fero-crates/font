@@ -1,10 +1,11 @@
 //! Integration tests for the `font` crate (synthetic TTF/OTF/TTC, rasterizer, SDF, layout, system
 //! fonts).
 
-use font::{
-    Font, FontCollection, FontError, GlyphId, LayoutOptions, OutlineCommand, SystemFonts,
-    TextAlign, TextLayout, TextStyle, WrapMode,
-};
+#[cfg(feature = "system")]
+use font::SystemFonts;
+use font::{Font, FontError, GlyphId, OutlineCommand};
+#[cfg(feature = "layout")]
+use font::{FontCollection, LayoutOptions, TextAlign, TextLayout, TextStyle, WrapMode};
 
 fn push_u16(buf: &mut Vec<u8>, v: u16) {
     buf.push((v >> 8) as u8);
@@ -287,6 +288,158 @@ fn build_synthetic_ttf(family: &str, include_cjk: bool) -> Vec<u8> {
     out
 }
 
+fn build_cff_index(items: &[Vec<u8>]) -> Vec<u8> {
+    if items.is_empty() {
+        return vec![0, 0];
+    }
+    let mut out = Vec::new();
+    push_u16(&mut out, items.len() as u16);
+    out.push(2); // offSize = 2
+    let mut off = 1u16;
+    push_u16(&mut out, off);
+    for item in items.iter() {
+        off += item.len() as u16;
+        push_u16(&mut out, off);
+    }
+    for item in items.iter() {
+        out.extend_from_slice(item);
+    }
+    out
+}
+
+fn push_cff_i32(buf: &mut Vec<u8>, v: i32) {
+    buf.push(29);
+    push_u32(buf, v as u32);
+}
+
+/// Assembles a synthetic CID-keyed OpenType/CFF (`.otf`) font using `FDArray` + `FDSelect`
+/// format 3 and a per-FD local subroutine for glyph 1 (`'A'`, `[50..150] x [0..100]`).
+fn build_synthetic_cff_otf() -> Vec<u8> {
+    let header: [u8; 4] = [1, 0, 4, 1];
+    let name_idx = build_cff_index(&[b"TestCID".to_vec()]);
+    let str_idx = build_cff_index(&[]);
+    let gsubr_idx = build_cff_index(&[]);
+    // Glyph 0: endchar; Glyph 1: callsubr(0) -> endchar
+    let charstrings_idx = build_cff_index(&[vec![14], vec![32, 10, 14]]);
+    // FDSelect Format 3: [0..1) -> FD 0, [1..2) -> FD 1, sentinel = 2
+    let fd_select: Vec<u8> = vec![3, 0, 2, 0, 0, 0, 0, 1, 1, 0, 2];
+
+    // FD 1 local subr 0: rmoveto(50, 0), hlineto(100), vlineto(100), hlineto(-100), return
+    let fd1_subrs = build_cff_index(&[vec![189, 139, 21, 239, 6, 239, 7, 39, 6, 11]]);
+    let mut fd1_priv = Vec::new();
+    push_cff_i32(&mut fd1_priv, 6); // Subrs immediately follows 6-byte Private DICT
+    fd1_priv.push(19);
+
+    let top_dict_idx_len = 27usize;
+    let cs_off = header.len() + name_idx.len() + top_dict_idx_len + str_idx.len() + gsubr_idx.len();
+    let fds_off = cs_off + charstrings_idx.len();
+    let fda_off = fds_off + fd_select.len();
+    let fd_array_len = 20usize;
+    let priv_off = fda_off + fd_array_len;
+
+    let mut fd1_dict = Vec::new();
+    push_cff_i32(&mut fd1_dict, fd1_priv.len() as i32);
+    push_cff_i32(&mut fd1_dict, priv_off as i32);
+    fd1_dict.push(18);
+    let fd_array = build_cff_index(&[Vec::new(), fd1_dict]);
+    assert_eq!(fd_array.len(), fd_array_len);
+
+    let mut top_dict = Vec::new();
+    push_cff_i32(&mut top_dict, cs_off as i32);
+    top_dict.push(17); // CharStrings
+    push_cff_i32(&mut top_dict, fda_off as i32);
+    top_dict.push(12);
+    top_dict.push(36); // FDArray
+    push_cff_i32(&mut top_dict, fds_off as i32);
+    top_dict.push(12);
+    top_dict.push(37); // FDSelect
+    let top_dict_idx = build_cff_index(&[top_dict]);
+    assert_eq!(top_dict_idx.len(), top_dict_idx_len);
+
+    let mut cff = Vec::new();
+    cff.extend_from_slice(&header);
+    cff.extend_from_slice(&name_idx);
+    cff.extend_from_slice(&top_dict_idx);
+    cff.extend_from_slice(&str_idx);
+    cff.extend_from_slice(&gsubr_idx);
+    cff.extend_from_slice(&charstrings_idx);
+    cff.extend_from_slice(&fd_select);
+    cff.extend_from_slice(&fd_array);
+    cff.extend_from_slice(&fd1_priv);
+    cff.extend_from_slice(&fd1_subrs);
+
+    let mut head = vec![0u8; 54];
+    head[18] = (1000u16 >> 8) as u8;
+    head[19] = (1000u16 & 0xff) as u8;
+
+    let mut hhea = vec![0u8; 36];
+    hhea[4] = (800u16 >> 8) as u8;
+    hhea[5] = (800u16 & 0xff) as u8;
+    hhea[6] = ((-200i16) >> 8) as u8;
+    hhea[7] = ((-200i16) & 0xff) as u8;
+    hhea[35] = 2;
+
+    let mut maxp = Vec::new();
+    push_u32(&mut maxp, 0x00005000);
+    push_u16(&mut maxp, 2);
+
+    let mut hmtx = Vec::new();
+    push_u16(&mut hmtx, 500);
+    push_i16(&mut hmtx, 0);
+    push_u16(&mut hmtx, 700);
+    push_i16(&mut hmtx, 50);
+
+    let mut cmap = Vec::new();
+    push_u16(&mut cmap, 0);
+    push_u16(&mut cmap, 1);
+    push_u16(&mut cmap, 3);
+    push_u16(&mut cmap, 10);
+    push_u32(&mut cmap, 12);
+    push_u16(&mut cmap, 12);
+    push_u16(&mut cmap, 0);
+    push_u32(&mut cmap, 28);
+    push_u32(&mut cmap, 0);
+    push_u32(&mut cmap, 1);
+    push_u32(&mut cmap, b'A' as u32);
+    push_u32(&mut cmap, b'A' as u32);
+    push_u32(&mut cmap, 1);
+
+    let all_tables: Vec<(&[u8], Vec<u8>)> = vec![
+        (b"CFF ", cff),
+        (b"cmap", cmap),
+        (b"head", head),
+        (b"hhea", hhea),
+        (b"hmtx", hmtx),
+        (b"maxp", maxp),
+    ];
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"OTTO");
+    push_u16(&mut out, all_tables.len() as u16);
+    push_u16(&mut out, 64);
+    push_u16(&mut out, 2);
+    push_u16(&mut out, 32);
+
+    let mut data_offset = 12 + all_tables.len() * 16;
+    let mut padded = Vec::new();
+    for (tag, mut bytes) in all_tables {
+        let len = bytes.len();
+        while (bytes.len() & 3) != 0 {
+            bytes.push(0);
+        }
+        out.extend_from_slice(tag);
+        push_u32(&mut out, 0);
+        push_u32(&mut out, data_offset as u32);
+        push_u32(&mut out, len as u32);
+        data_offset += bytes.len();
+        padded.push(bytes);
+    }
+    for bytes in padded {
+        out.extend_from_slice(&bytes);
+    }
+    out
+}
+
 #[test]
 fn parse_ttf_metrics_outlines_compound_and_kerning() {
     let bytes = build_synthetic_ttf("FeroTestSans", false);
@@ -334,7 +487,7 @@ fn parse_ttf_metrics_outlines_compound_and_kerning() {
 }
 
 #[test]
-fn analytic_rasterizer_coverage_subpixel_and_sdf() {
+fn analytic_rasterizer_coverage_and_subpixel() {
     let font = Font::from_bytes(build_synthetic_ttf("FeroRaster", false)).unwrap();
 
     // Solid box 'A' ([50..650] x [0..700]) at 20px -> [1..13] x [0..14] = 12x14 solid pixels
@@ -360,6 +513,12 @@ fn analytic_rasterizer_coverage_subpixel_and_sdf() {
     assert_eq!(r_o.bitmap[(h / 2) * w + (w / 2)], 255);
     let has_aa = r_o.bitmap.iter().any(|&v| v > 10 && v < 245);
     assert!(has_aa, "expected anti-aliased edge pixels on curved glyph O");
+}
+
+#[cfg(feature = "sdf")]
+#[test]
+fn sdf_rasterizer_distance_field() {
+    let font = Font::from_bytes(build_synthetic_ttf("FeroSdf", false)).unwrap();
 
     // SDF rasterization: center > 200 (deep inside), corner < 50 (far outside), edge around 128
     let sdf = font.rasterize_sdf(font.lookup_glyph('A'), 20.0, 4);
@@ -371,6 +530,37 @@ fn analytic_rasterizer_coverage_subpixel_and_sdf() {
     assert!(sdf.bitmap[(sh / 2) * sw + (sw / 2)] > 220);
 }
 
+#[cfg(feature = "cff")]
+#[test]
+fn parse_cff_otf_and_cid_fdselect() {
+    let font = Font::from_bytes(build_synthetic_cff_otf()).unwrap();
+    let gid = font.lookup_glyph('A');
+    assert_eq!(gid, GlyphId(1));
+
+    let outline = font.glyph_outline(gid);
+    assert!((outline.bounds.xmin - 50.0).abs() < 1e-3);
+    assert!((outline.bounds.ymin - 0.0).abs() < 1e-3);
+    assert!((outline.bounds.xmax - 150.0).abs() < 1e-3);
+    assert!((outline.bounds.ymax - 100.0).abs() < 1e-3);
+
+    let rast = font.rasterize_glyph(gid, 40.0, 0.0);
+    assert!(rast.metrics.width > 0 && rast.metrics.height > 0);
+    assert!(rast.bitmap.iter().any(|&v| v > 200));
+}
+
+#[cfg(not(feature = "cff"))]
+#[test]
+fn cff_disabled_reports_clear_error() {
+    let err = Font::from_bytes(build_synthetic_cff_otf()).err().unwrap();
+    match err {
+        FontError::UnsupportedFormat(msg) => {
+            assert!(msg.contains("cff"), "unexpected error message: {}", msg);
+        }
+        other => panic!("expected UnsupportedFormat, got {:?}", other),
+    }
+}
+
+#[cfg(feature = "layout")]
 #[test]
 fn layout_fallback_wrapping_alignment_and_hit_testing() {
     let latin = Font::from_bytes(build_synthetic_ttf("Latin", false)).unwrap();
@@ -433,12 +623,46 @@ fn layout_fallback_wrapping_alignment_and_hit_testing() {
     assert!((sel[0].width - 34.0).abs() < 1e-3);
 }
 
+#[cfg(feature = "layout")]
+#[test]
+fn layout_cursor_position_newlines_and_multibyte() {
+    let cjk = Font::from_bytes(build_synthetic_ttf("CJK", true)).unwrap();
+    let coll = FontCollection::from_font(cjk);
+    let style = TextStyle {
+        font_size: 20.0,
+        ..TextStyle::default()
+    };
+
+    // CRLF line break: byte indices pointing at '\r' (2) or '\n' (3) must stay at end of line 0
+    let crlf = TextLayout::compute(&coll, "AA\r\nBB", style, LayoutOptions::default());
+    assert_eq!(crlf.lines().len(), 2);
+    let c_cr = crlf.cursor_position(2);
+    let c_lf = crlf.cursor_position(3);
+    let c_next = crlf.cursor_position(4);
+    assert_eq!(c_cr.line_index, 0);
+    assert_eq!(c_lf.line_index, 0);
+    assert_eq!(c_lf.byte_index, 2);
+    assert_eq!(c_next.line_index, 1);
+    assert_eq!(c_next.byte_index, 4);
+
+    // Multi-byte UTF-8 interior index: '中' occupies bytes 1..4 in "A中B"
+    let mb = TextLayout::compute(&coll, "A中B", style, LayoutOptions::default());
+    let c_start = mb.cursor_position(1);
+    let c_mid = mb.cursor_position(2);
+    let c_end = mb.cursor_position(4);
+    assert_eq!(c_start.byte_index, 1);
+    assert_eq!(c_mid.byte_index, 1);
+    assert!((c_mid.x - c_start.x).abs() < 1e-3);
+    assert_eq!(c_end.byte_index, 4);
+}
+
 #[test]
 fn error_handling_on_invalid_inputs() {
-    assert!(matches!(
-        Font::from_bytes(vec![1, 2, 3]),
-        Err(FontError::InvalidFormat(_))
-    ));
+    let err = Font::from_bytes(vec![1, 2, 3]).err().unwrap();
+    assert!(matches!(err, FontError::InvalidFormat(_)));
+    let dyn_err: &dyn std::error::Error = &err;
+    assert!(!dyn_err.to_string().is_empty());
+
     let valid = build_synthetic_ttf("Single", false);
     assert!(matches!(
         Font::from_collection(valid, 1),
@@ -446,6 +670,7 @@ fn error_handling_on_invalid_inputs() {
     ));
 }
 
+#[cfg(feature = "system")]
 #[test]
 fn system_fonts_discovery_and_real_font_rasterize() {
     let sys = SystemFonts::scan();
@@ -468,7 +693,7 @@ fn load_font_from_file_accepts_str_path_and_pathbuf() {
     let bytes = build_synthetic_ttf("FileTest", false);
     std::fs::write(&file_path, &bytes).unwrap();
 
-    // &str, &Path, and PathBuf all work with Font::from_file / from_file_index / push_file
+    // &str, &Path, and PathBuf all work with Font::from_file / from_file_index
     let f_str = Font::from_file(file_path.to_str().unwrap()).unwrap();
     let f_path = Font::from_file(file_path.as_path()).unwrap();
     let f_buf = Font::from_file_index(file_path.clone(), 0).unwrap();
@@ -476,12 +701,34 @@ fn load_font_from_file_accepts_str_path_and_pathbuf() {
     assert_eq!(f_path.metadata().family, "FileTest");
     assert_eq!(f_buf.metadata().family, "FileTest");
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "layout")]
+#[test]
+fn font_collection_push_file() {
+    let dir = std::env::temp_dir().join(format!("fero_font_coll_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let file_path = dir.join("synthetic.ttf");
+    std::fs::write(&file_path, build_synthetic_ttf("CollFileTest", false)).unwrap();
+
     let mut collection = FontCollection::new();
     let id = collection.push_file(&file_path).unwrap();
-    assert_eq!(collection.get(id).unwrap().metadata().family, "FileTest");
+    assert_eq!(collection.get(id).unwrap().metadata().family, "CollFileTest");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "system")]
+#[test]
+fn system_fonts_scan_dirs_reads_metadata() {
+    let dir = std::env::temp_dir().join(format!("fero_font_scan_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let file_path = dir.join("synthetic.ttf");
+    std::fs::write(&file_path, build_synthetic_ttf("ScanFileTest", false)).unwrap();
 
     let scanned = SystemFonts::scan_dirs(&[dir.clone()]);
-    assert!(scanned.faces().iter().any(|f| f.family == "FileTest"));
+    assert!(scanned.faces().iter().any(|f| f.family == "ScanFileTest"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

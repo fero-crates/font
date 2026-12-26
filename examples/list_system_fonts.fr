@@ -1,0 +1,26 @@
+//! Lists installed system font families discovered via `font::SystemFonts::scan`.
+
+#[cfg(feature = "system")]
+fn main() {
+    use font::SystemFonts;
+
+    let sys = SystemFonts::scan();
+    println!("Discovered {} installed font faces:", sys.faces().len());
+    for face in sys.faces().iter().take(25) {
+        println!(
+            "  - {} ({}, weight={}, mono={}, italic={}) [{}#{}]",
+            face.family,
+            face.subfamily,
+            face.weight,
+            face.is_monospace,
+            face.is_italic,
+            face.path,
+            face.index
+        );
+    }
+}
+
+#[cfg(not(feature = "system"))]
+fn main() {
+    println!("Enable feature `system` to run this example.");
+}

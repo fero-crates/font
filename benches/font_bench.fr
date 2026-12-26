@@ -1,6 +1,8 @@
 //! Benchmarks for glyph rasterization, SDF generation, and paragraph layout.
 
-use font::{Font, FontCollection, LayoutOptions, TextLayout, TextStyle};
+use font::Font;
+#[cfg(feature = "layout")]
+use font::{FontCollection, LayoutOptions, TextLayout, TextStyle};
 
 fn build_bench_ttf() -> Vec<u8> {
     fn u16be(b: &mut Vec<u8>, v: u16) {
@@ -129,6 +131,7 @@ fn bench_rasterize_curved_glyph_32px(b: &mut std::bench::Bencher) {
     });
 }
 
+#[cfg(feature = "sdf")]
 #[bench]
 fn bench_rasterize_sdf_24px(b: &mut std::bench::Bencher) {
     let font = Font::from_bytes(build_bench_ttf()).unwrap();
@@ -139,6 +142,7 @@ fn bench_rasterize_sdf_24px(b: &mut std::bench::Bencher) {
     });
 }
 
+#[cfg(feature = "layout")]
 #[bench]
 fn bench_layout_paragraph_200_chars(b: &mut std::bench::Bencher) {
     let font = Font::from_bytes(build_bench_ttf()).unwrap();

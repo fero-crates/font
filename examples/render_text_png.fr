@@ -1,0 +1,98 @@
+//! Rasterizes laid-out text to an anti-aliased PNG using `font` and `image`.
+
+#[cfg(all(feature = "layout", feature = "system"))]
+fn main() {
+    use font::{FontCollection, LayoutOptions, SystemFonts, TextAlign, TextLayout, TextStyle};
+    use image::{ColorType, Image};
+
+    let sys = SystemFonts::scan();
+    let sans = sys
+        .load_default_sans()
+        .expect("failed to find a default sans-serif system font");
+
+    let mut fonts = FontCollection::from_font(sans);
+    if let Ok(cjk) = sys.load_default_cjk() {
+        fonts.push(cjk);
+    }
+
+    let style = TextStyle {
+        font_size: 28.0,
+        ..TextStyle::default()
+    };
+    let options = LayoutOptions {
+        max_width: Some(560.0),
+        align: TextAlign::Left,
+        ..LayoutOptions::default()
+    };
+    let layout = TextLayout::compute(
+        &fonts,
+        "Hello from Fero font!\nPure-Fero analytic anti-aliased rasterizer.",
+        style,
+        options,
+    );
+
+    let width = 640u32;
+    let height = 180u32;
+    let mut canvas = Image::from_rgba_fill(width, height, ColorType::Rgba8, [22, 24, 30, 255]);
+    let origin_x = 32.0f32;
+    let origin_y = 32.0f32;
+    let fg: [u8; 3] = [240, 244, 255];
+
+    for g in layout.glyphs().iter() {
+        let Some(font) = fonts.get(g.font_id) else {
+            continue;
+        };
+        let sub_x = (g.subpixel_bin as f32) * 0.25;
+        let rast = font.rasterize_glyph(g.glyph_id, g.font_size, sub_x);
+        if rast.metrics.width == 0 || rast.metrics.height == 0 {
+            continue;
+        }
+        let gx = (origin_x + g.x).floor() as i32 + rast.metrics.xmin;
+        let gy = (origin_y + g.baseline_y).round() as i32
+            - (rast.metrics.ymin + rast.metrics.height as i32);
+        let bw = rast.metrics.width as usize;
+
+        for row in 0..rast.metrics.height as i32 {
+            let dy = gy + row;
+            if dy < 0 || dy >= height as i32 {
+                continue;
+            }
+            for col in 0..rast.metrics.width as i32 {
+                let dx = gx + col;
+                if dx < 0 || dx >= width as i32 {
+                    continue;
+                }
+                let cov = rast.bitmap[(row as usize) * bw + (col as usize)];
+                if cov == 0 {
+                    continue;
+                }
+                let a = (cov as f32) / 255.0;
+                let bg = canvas.get_pixel_rgba(dx as u32, dy as u32);
+                let blend = |f: u8, b: u8| -> u8 {
+                    ((f as f32) * a + (b as f32) * (1.0 - a) + 0.5).clamp(0.0, 255.0) as u8
+                };
+                canvas.put_pixel_rgba(
+                    dx as u32,
+                    dy as u32,
+                    [
+                        blend(fg[0], bg[0]),
+                        blend(fg[1], bg[1]),
+                        blend(fg[2], bg[2]),
+                        255,
+                    ],
+                );
+            }
+        }
+    }
+
+    let out_path = std::env::temp_dir().join("fero_font_example.png");
+    canvas
+        .save(&out_path)
+        .expect("failed to save rendered text PNG");
+    println!("Rendered text image to {}", out_path.display());
+}
+
+#[cfg(not(all(feature = "layout", feature = "system")))]
+fn main() {
+    println!("Enable features `layout` and `system` to run this example.");
+}

@@ -12,6 +12,16 @@ use crate::{
 pub struct FontId(pub usize);
 
 /// An ordered fallback chain of parsed [`Font`] faces (e.g. Latin sans + CJK fallback + symbols).
+///
+/// # Examples
+///
+/// ```fero
+/// use font::{FontCollection, FontId};
+///
+/// let collection = FontCollection::new();
+/// assert!(collection.is_empty());
+/// assert_eq!(collection.resolve_char('A', FontId(0)), None);
+/// ```
 #[derive(Clone, Default)]
 pub struct FontCollection {
     fonts: Vec<Font>,
@@ -274,6 +284,25 @@ struct ShapedChar {
 
 impl TextLayout {
     /// Computes line breaks, fallback glyph resolution, kerning, and alignment for `text`.
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use font::{Font, FontCollection, LayoutOptions, TextLayout, TextStyle};
+    ///
+    /// let font = Font::from_file("/path/to/font.ttf").unwrap();
+    /// let fonts = FontCollection::from_font(font);
+    /// let layout = TextLayout::compute(
+    ///     &fonts,
+    ///     "Hello, Fero!",
+    ///     TextStyle::default(),
+    ///     LayoutOptions {
+    ///         max_width: Some(240.0),
+    ///         ..LayoutOptions::default()
+    ///     },
+    /// );
+    /// assert!(!layout.lines().is_empty());
+    /// ```
     pub fn compute(
         fonts: &FontCollection,
         text: &str,
@@ -453,6 +482,23 @@ impl TextLayout {
     ///
     /// Useful for mouse clicks and dragging selections, as well as placing OS IME candidate
     /// windows.
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use font::{Font, FontCollection, LayoutOptions, TextLayout, TextStyle};
+    ///
+    /// let font = Font::from_file("/path/to/font.ttf").unwrap();
+    /// let fonts = FontCollection::from_font(font);
+    /// let layout = TextLayout::compute(
+    ///     &fonts,
+    ///     "Hello",
+    ///     TextStyle::default(),
+    ///     LayoutOptions::default(),
+    /// );
+    /// let cursor = layout.hit_test(12.0, 8.0);
+    /// assert!(cursor.byte_index <= "Hello".len());
+    /// ```
     pub fn hit_test(&self, x: f32, y: f32) -> CursorPosition {
         if self.lines.is_empty() {
             return CursorPosition {
@@ -524,11 +570,16 @@ impl TextLayout {
             };
         }
 
-        for line in self.lines.iter() {
+        for (idx, line) in self.lines.iter().enumerate() {
+            if let Some(next) = self.lines.get(idx + 1) {
+                if clamped >= next.byte_start {
+                    continue;
+                }
+            }
             let lh = line.bottom_y - line.top_y;
             let slice = &self.glyphs[line.glyph_start..line.glyph_end];
             for g in slice.iter() {
-                if clamped <= g.byte_index {
+                if clamped < g.byte_index + g.byte_len {
                     return CursorPosition {
                         byte_index: g.byte_index,
                         line_index: line.index,
@@ -538,18 +589,16 @@ impl TextLayout {
                     };
                 }
             }
-            if clamped <= line.byte_end {
-                let end_x = slice
-                    .last()
-                    .map_or(line.left_x, |last| last.x + last.advance);
-                return CursorPosition {
-                    byte_index: clamped,
-                    line_index: line.index,
-                    x: end_x,
-                    y: line.top_y,
-                    height: lh,
-                };
-            }
+            let end_x = slice
+                .last()
+                .map_or(line.left_x, |last| last.x + last.advance);
+            return CursorPosition {
+                byte_index: line.byte_end,
+                line_index: line.index,
+                x: end_x,
+                y: line.top_y,
+                height: lh,
+            };
         }
 
         let last_line = &self.lines[self.lines.len() - 1];
@@ -558,7 +607,7 @@ impl TextLayout {
             .last()
             .map_or(last_line.left_x, |last| last.x + last.advance);
         CursorPosition {
-            byte_index: clamped,
+            byte_index: last_line.byte_end,
             line_index: last_line.index,
             x: end_x,
             y: last_line.top_y,
