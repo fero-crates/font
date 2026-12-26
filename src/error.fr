@@ -1,20 +1,24 @@
 //! Error types returned by font parsing, rasterization, and discovery APIs.
 
-use std::{error, fmt};
+use errors::Error;
 
 /// Result alias using [`FontError`].
 pub type FontResult<T> = Result<T, FontError>;
 
 /// Errors produced when loading, parsing, or rasterizing fonts.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum FontError {
     /// Input bytes are truncated or do not contain a valid SFNT/TTC header.
+    #[error("invalid font format: {0}")]
     InvalidFormat(String),
     /// A required TrueType/OpenType table (such as `head`, `hhea`, `maxp`, or `cmap`) is missing.
+    #[error("missing required font table '{0}'")]
     MissingTable(&'static str),
     /// The font uses an unsupported subtable or outline format.
+    #[error("unsupported font format: {0}")]
     UnsupportedFormat(String),
     /// Requested font index in a `.ttc` collection is out of range.
+    #[error("font collection index {index} out of bounds (count = {count})")]
     IndexOutOfBounds {
         /// Requested face index.
         index: u32,
@@ -22,28 +26,9 @@ pub enum FontError {
         count: u32,
     },
     /// Failed to read a font file from disk.
+    #[error("font I/O error: {0}")]
     Io(String),
     /// No matching system font was found.
+    #[error("font not found: {0}")]
     FontNotFound(String),
 }
-
-impl fmt::Display for FontError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            FontError::InvalidFormat(msg) => write!(f, "invalid font format: {}", msg),
-            FontError::MissingTable(tag) => write!(f, "missing required font table '{}'", tag),
-            FontError::UnsupportedFormat(msg) => write!(f, "unsupported font format: {}", msg),
-            FontError::IndexOutOfBounds { index, count } => {
-                write!(
-                f,
-                "font collection index {} out of bounds (count = {})",
-                index, count
-            )
-            }
-            FontError::Io(msg) => write!(f, "font I/O error: {}", msg),
-            FontError::FontNotFound(msg) => write!(f, "font not found: {}", msg),
-        }
-    }
-}
-
-impl error::Error for FontError {}

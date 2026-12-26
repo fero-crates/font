@@ -1,12 +1,15 @@
 [package]
 name = "font"
-version = "0.3.1"
+version = "0.3.2"
 description = "Pure-Fero TrueType/OpenType/TTC font parser, analytic anti-aliased & SDF rasterizer, system font discovery, and text layout engine"
 license = "MIT"
 repository = "https://github.com/fero-crates/font"
 authors = ["Fero Contributors"]
 categories = ["graphics", "text-processing"]
 keywords = ["font", "ttf", "otf", "rasterizer", "layout"]
+
+[dependencies]
+errors = "0.1"
 
 [features]
 default = ["cff", "sdf", "layout", "system"]
