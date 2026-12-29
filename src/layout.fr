@@ -208,7 +208,8 @@ pub struct PositionedGlyph {
     pub line_index: usize,
     /// Effective font size in logical pixels.
     pub font_size: f32,
-    /// Quantized subpixel bin in `0..subpixel_bins`.
+    /// Quantized subpixel bin in `0..subpixel_bins`, for a layout drawn unscaled at a whole
+    /// pixel.
     pub subpixel_bin: u8,
 }
 
@@ -274,6 +275,7 @@ pub struct TextLayout {
     height: f32,
     text_len: usize,
     default_line_height: f32,
+    subpixel_bins: u8,
 }
 
 #[derive(Copy, Clone)]
@@ -332,6 +334,7 @@ impl TextLayout {
         if fonts.is_empty() {
             return TextLayout {
                 text_len: text.len(),
+                subpixel_bins: options.subpixel_bins.max(1),
                 ..TextLayout::default()
             };
         }
@@ -476,7 +479,15 @@ impl TextLayout {
             height: y_cursor,
             text_len: text.len(),
             default_line_height: line_height,
+            subpixel_bins: bins,
         }
+    }
+
+    /// The number of horizontal subpixel positions asked for with
+    /// [`LayoutOptions::subpixel_bins`]. A renderer that scales or moves the layout has to compute
+    /// the bins again, for the positions in its own pixels.
+    pub fn subpixel_bins(&self) -> u8 {
+        self.subpixel_bins.max(1)
     }
 
     /// All laid-out glyphs across all lines.

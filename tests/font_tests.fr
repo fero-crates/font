@@ -784,6 +784,8 @@ fn tabs_and_invisible_characters() {
         let layout = TextLayout::compute(&fonts, text, style, LayoutOptions::default());
         layout.glyphs().iter().map(|g| g.x).collect()
     };
+    let layout = TextLayout::compute(&fonts, "A", style, LayoutOptions::default());
+    assert_eq!(layout.subpixel_bins(), 4);
     assert_eq!(x_of("\tA\tA"), [0.0, 24.0, 31.0, 48.0]);
     assert_eq!(x_of("\t\tA"), [0.0, 24.0, 48.0]);
 
