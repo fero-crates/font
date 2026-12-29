@@ -1,0 +1,369 @@
+//! Glyphs that lean on rarely used parts of the font formats, and fonts made to waste time or
+//! memory. The fonts are built here.
+
+use std::time::{Duration, Instant};
+
+use font::{Font, FontError, GlyphId, Outline, OutlineCommand};
+
+fn put16(buf: &mut Vec<u8>, v: i32) {
+    buf.extend_from_slice(&(v as u16).to_be_bytes());
+}
+
+fn put32(buf: &mut Vec<u8>, v: usize) {
+    buf.extend_from_slice(&(v as u32).to_be_bytes());
+}
+
+/// Joins `tables` (sorted by tag) and those that every font needs. Glyph n is the character
+/// `'A' + n - 1`; `lsb` has the left side bearings.
+fn font_file(mut tables: Vec<(&'static str, Vec<u8>)>, upem: u16, lsb: &[i32]) -> Vec<u8> {
+    let count = lsb.len();
+    let mut head = vec![0u8; 54];
+    head[18..20].copy_from_slice(&upem.to_be_bytes());
+    head[51] = 1;
+    let mut hhea = vec![0u8; 36];
+    hhea[4..6].copy_from_slice(&800u16.to_be_bytes());
+    hhea[35] = count as u8;
+    let mut maxp = vec![0, 1, 0, 0];
+    put16(&mut maxp, count as i32);
+    let mut hmtx = Vec::new();
+    for l in lsb.iter() {
+        put16(&mut hmtx, 1000);
+        put16(&mut hmtx, *l);
+    }
+    let mut cmap = vec![0, 0, 0, 1, 0, 3, 0, 10, 0, 0, 0, 12, 0, 12, 0, 0];
+    for v in [28, 0, 1, 65, 63 + count, 1] {
+        put32(&mut cmap, v);
+    }
+    tables.push(("cmap", cmap));
+    tables.push(("head", head));
+    tables.push(("hhea", hhea));
+    tables.push(("hmtx", hmtx));
+    tables.push(("maxp", maxp));
+    tables.sort_by(|a, b| a.0.cmp(b.0));
+
+    let mut out = vec![0, 1, 0, 0];
+    put16(&mut out, tables.len() as i32);
+    out.extend_from_slice(&[0; 6]);
+    let mut at = 12 + tables.len() * 16;
+    for (tag, bytes) in tables.iter() {
+        out.extend_from_slice(tag.as_bytes());
+        put32(&mut out, 0);
+        put32(&mut out, at);
+        put32(&mut out, bytes.len());
+        at += bytes.len().next_multiple_of(4);
+    }
+    for (_, mut bytes) in tables {
+        bytes.resize(bytes.len().next_multiple_of(4), 0);
+        out.extend_from_slice(&bytes);
+    }
+    out
+}
+
+fn truetype(glyphs: &[Vec<u8>], upem: u16, lsb: &[i32]) -> Vec<u8> {
+    let mut glyf = Vec::new();
+    let mut loca = Vec::new();
+    for g in glyphs.iter() {
+        put32(&mut loca, glyf.len());
+        glyf.extend_from_slice(g);
+        glyf.resize(glyf.len().next_multiple_of(4), 0);
+    }
+    put32(&mut loca, glyf.len());
+    font_file(vec![("glyf", glyf), ("loca", loca)], upem, lsb)
+}
+
+/// A square with its lower left corner at `(x, 0)`.
+fn square(x: i32, size: i32) -> Vec<u8> {
+    let mut g = Vec::new();
+    for v in [1, x, 0, x + size, size, 3, 0] {
+        put16(&mut g, v);
+    }
+    g.extend_from_slice(&[1, 1, 1, 1]);
+    for v in [x, 0, size, 0, 0, size, 0, -size] {
+        put16(&mut g, v);
+    }
+    g
+}
+
+/// A composite of `(flags, glyph, arg1, arg2)`, with 16-bit arguments.
+fn composite(xmin: i32, parts: &[(i32, i32, i32, i32)]) -> Vec<u8> {
+    let mut g = Vec::new();
+    for v in [-1, xmin, 0, 0, 0] {
+        put16(&mut g, v);
+    }
+    for (i, p) in parts.iter().enumerate() {
+        let more = if i + 1 < parts.len() { 0x20 } else { 0 };
+        for v in [p.0 | 1 | more, p.1, p.2, p.3] {
+            put16(&mut g, v);
+        }
+    }
+    g
+}
+
+const OFFSET: i32 = 2;
+
+fn bounds(o: &Outline) -> [f32; 4] {
+    [o.bounds.xmin, o.bounds.ymin, o.bounds.xmax, o.bounds.ymax]
+}
+
+fn contours(o: &Outline) -> usize {
+    o.commands
+        .iter()
+        .filter(|c| matches!(c, OutlineCommand::MoveTo(..)))
+        .count()
+}
+
+#[test]
+fn a_glyph_starts_at_its_left_side_bearing() {
+    let glyphs = [
+        Vec::new(),
+        square(100, 500),
+        composite(100, &[(OFFSET, 1, 0, 0), (OFFSET, 1, 600, 0)]),
+    ];
+    let font = Font::from_bytes(truetype(&glyphs, 1000, &[0, 20, 100])).unwrap();
+    let simple = font.glyph_outline(GlyphId(1));
+    assert_eq!(bounds(&simple), [20.0, 0.0, 520.0, 500.0]);
+    // The parts are placed by their own coordinates, not by their bearings.
+    let both = font.glyph_outline(GlyphId(2));
+    assert_eq!(bounds(&both), [100.0, 0.0, 1200.0, 500.0]);
+}
+
+#[test]
+fn a_component_can_be_placed_by_points() {
+    // Point 0 (lower left) of the small square goes onto point 2 (upper right) of the large one.
+    let glyphs = [
+        Vec::new(),
+        square(0, 500),
+        square(50, 100),
+        composite(0, &[(OFFSET, 1, 0, 0), (0, 2, 2, 0)]),
+    ];
+    let font = Font::from_bytes(truetype(&glyphs, 1000, &[0; 4])).unwrap();
+    let o = font.glyph_outline(GlyphId(3));
+    assert_eq!(contours(&o), 2);
+    assert_eq!(bounds(&o), [0.0, 0.0, 600.0, 600.0]);
+}
+
+#[test]
+fn nested_components_have_a_limit() {
+    // 60^6 squares.
+    let mut glyphs = vec![Vec::new(), square(0, 500)];
+    for i in 1..7 {
+        glyphs.push(composite(0, &vec![(OFFSET, i, 0, 0); 60]));
+    }
+    let font = Font::from_bytes(truetype(&glyphs, 1000, &[0; 8])).unwrap();
+    let start = Instant::now();
+    assert_eq!(contours(&font.glyph_outline(GlyphId(2))), 60);
+    assert_eq!(contours(&font.glyph_outline(GlyphId(3))), 3600);
+    assert!(font.glyph_outline(GlyphId(7)).commands.is_empty());
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn units_per_em_must_be_sensible() {
+    let glyphs = [Vec::new(), square(0, 500)];
+    for upem in [0, 1, 15, 16385] {
+        let res = Font::from_bytes(truetype(&glyphs, upem, &[0, 0]));
+        assert!(matches!(res, Err(FontError::InvalidFormat(_))), "{}", upem);
+    }
+    assert!(Font::from_bytes(truetype(&glyphs, 16, &[0, 0])).is_ok());
+    assert!(Font::from_bytes(truetype(&glyphs, 16384, &[0, 0])).is_ok());
+}
+
+#[test]
+fn bitmaps_have_a_largest_size() {
+    let glyphs = [Vec::new(), square(0, 1000)];
+    let font = Font::from_bytes(truetype(&glyphs, 1000, &[0, 0])).unwrap();
+    let large = font.rasterize_glyph(GlyphId(1), 2000.0, 0.0);
+    assert_eq!((large.metrics.width, large.metrics.height), (2000, 2000));
+    for px in [1e6, 1e12, f32::INFINITY, f32::NAN] {
+        let r = font.rasterize_glyph(GlyphId(1), px, 0.0);
+        assert!(r.bitmap.is_empty(), "{}", px);
+        assert_eq!((r.metrics.width, r.metrics.height), (0, 0));
+    }
+}
+
+#[cfg(feature = "sdf")]
+#[test]
+fn distance_fields_have_a_largest_size() {
+    let glyphs = [Vec::new(), square(0, 1000)];
+    let font = Font::from_bytes(truetype(&glyphs, 1000, &[0, 0])).unwrap();
+    assert!(!font.rasterize_sdf(GlyphId(1), 20.0, 4).bitmap.is_empty());
+    assert!(font.rasterize_sdf(GlyphId(1), 1e6, 4).bitmap.is_empty());
+}
+
+#[cfg(feature = "cff")]
+mod cff {
+    use super::*;
+
+    fn index(items: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        put16(&mut out, items.len() as i32);
+        if items.is_empty() {
+            return out;
+        }
+        out.push(4);
+        let mut at = 1;
+        put32(&mut out, at);
+        for item in items.iter() {
+            at += item.len();
+            put32(&mut out, at);
+        }
+        for item in items.iter() {
+            out.extend_from_slice(item);
+        }
+        out
+    }
+
+    /// A number of a charstring.
+    fn num(v: i32) -> Vec<u8> {
+        let mut out = vec![28];
+        put16(&mut out, v);
+        out
+    }
+
+    fn string(nums: &[i32], ops: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = nums.iter().flat_map(|v| num(*v)).collect();
+        out.extend_from_slice(ops);
+        out
+    }
+
+    fn dict_offset(out: &mut Vec<u8>, v: usize, op: u8) {
+        out.push(29);
+        put32(out, v);
+        out.push(op);
+    }
+
+    /// `scale` is the text of the FontMatrix's scale; `names` the SIDs of the glyphs from 1 on.
+    fn font(
+        upem: u16,
+        scale: Option<&str>,
+        glyphs: &[Vec<u8>],
+        subrs: &[Vec<u8>],
+        names: &[i32],
+    ) -> Font {
+        let mut matrix = Vec::new();
+        if let Some(scale) = scale {
+            let real = |text: &str| {
+                let mut nibbles: Vec<u8> = text
+                    .bytes()
+                    .map(|b| match b {
+                        b'.' => 0xa,
+                        d => d - b'0',
+                    })
+                    .collect();
+                nibbles.push(0xf);
+                if nibbles.len() % 2 == 1 {
+                    nibbles.push(0xf);
+                }
+                let mut out = vec![30];
+                out.extend(nibbles.chunks(2).map(|p| p[0] << 4 | p[1]));
+                out
+            };
+            for part in [scale, "0", "0", scale, "0", "0"] {
+                matrix.extend(real(part));
+            }
+            matrix.extend_from_slice(&[12, 7]);
+        }
+        let gsubrs = index(subrs);
+        let strings = index(glyphs);
+        let mut charset = vec![0];
+        for n in names.iter() {
+            put16(&mut charset, *n);
+        }
+        let start = 4 + 2 + (2 + 1 + 8 + matrix.len() + 12) + 2 + gsubrs.len();
+        let mut top = matrix;
+        dict_offset(&mut top, start, 17);
+        dict_offset(&mut top, start + strings.len(), 15);
+        let mut out = vec![1, 0, 4, 4];
+        out.extend(index(&[]));
+        out.extend(index(&[top]));
+        out.extend(index(&[]));
+        out.extend(gsubrs);
+        assert_eq!(out.len(), start);
+        out.extend(strings);
+        out.extend(charset);
+        let file = font_file(vec![("CFF ", out)], upem, &vec![0; glyphs.len()]);
+        Font::from_bytes(file).unwrap()
+    }
+
+    /// `size hlineto size vlineto -size hlineto` after a move to `(x, y)`.
+    fn square(x: i32, y: i32, size: i32) -> Vec<u8> {
+        let mut out = string(&[x, y], &[21]);
+        out.extend(string(&[size, size, -size], &[6]));
+        out
+    }
+
+    fn end(mut glyph: Vec<u8>) -> Vec<u8> {
+        glyph.push(14);
+        glyph
+    }
+
+    #[test]
+    fn the_size_comes_from_the_head_table() {
+        for (upem, scale) in [(1000, None), (2048, Some("0.00048828125"))] {
+            let f = font(upem, scale, &[vec![14], end(square(0, 0, 500))], &[], &[1]);
+            let o = f.glyph_outline(GlyphId(1));
+            for (got, want) in bounds(&o).iter().zip([0.0, 0.0, 500.0, 500.0]) {
+                assert!((got - want).abs() < 0.01, "{:?}", o.bounds);
+            }
+        }
+    }
+
+    #[test]
+    fn hflex1_and_flex1_draw_two_curves() {
+        let hflex1 = string(&[10, 1, 20, 9, 30, 30, 20, -4, 10], &[12, 36, 14]);
+        let flat = string(&[10, 1, 20, 9, 30, 0, 30, 0, 20, -4, 10], &[12, 37, 14]);
+        let tall = string(&[1, 10, 9, 20, 0, 30, 0, 30, -4, 20, 10], &[12, 37, 14]);
+        let move_to = string(&[100, 100], &[21]);
+        let glyphs: Vec<Vec<u8>> = [vec![], hflex1, flat, tall]
+            .iter()
+            .map(|g| [move_to.clone(), g.clone()].concat())
+            .collect();
+        let f = font(1000, None, &glyphs, &[], &[1, 2, 3]);
+        for (gid, want) in [
+            (1, (220.0, 100.0)),
+            (2, (220.0, 100.0)),
+            (3, (100.0, 220.0)),
+        ] {
+            let o = f.glyph_outline(GlyphId(gid));
+            let ends: Vec<(f32, f32)> = o
+                .commands
+                .iter()
+                .filter_map(|c| match c {
+                    OutlineCommand::CurveTo(_, _, _, _, x, y) => Some((*x, *y)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ends.len(), 2, "glyph {}", gid);
+            assert_eq!(ends[1], want, "glyph {}", gid);
+        }
+    }
+
+    #[test]
+    fn endchar_can_join_a_letter_and_an_accent() {
+        // SID 34 is `A` (code 65), SID 125 is `acute` (code 194).
+        let glyphs = [
+            vec![14],
+            end(square(0, 0, 500)),
+            end(square(10, 0, 100)),
+            string(&[200, 600, 65, 194], &[14]),
+        ];
+        let f = font(1000, None, &glyphs, &[], &[34, 125, 171]);
+        let o = f.glyph_outline(GlyphId(3));
+        assert_eq!(contours(&o), 2);
+        assert_eq!(bounds(&o), [0.0, 0.0, 500.0, 700.0]);
+    }
+
+    #[test]
+    fn nested_subroutines_have_a_limit() {
+        // Each of ten subroutines calls the next one 100 times.
+        let call = |n: i32| string(&[n - 107], &[29]);
+        let mut subrs: Vec<Vec<u8>> = (1..10).map(|n| call(n).repeat(100)).collect();
+        subrs.push(square(0, 0, 5));
+        let glyphs = [vec![14], end(call(0)), end(call(9))];
+        let f = font(1000, None, &glyphs, &subrs, &[1, 2]);
+        let start = Instant::now();
+        assert!(f.glyph_outline(GlyphId(1)).commands.is_empty());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(contours(&f.glyph_outline(GlyphId(2))), 1);
+    }
+}

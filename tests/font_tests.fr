@@ -732,3 +732,68 @@ fn system_fonts_scan_dirs_reads_metadata() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(feature = "layout")]
+fn lines_of(text: &str, max_width: f32) -> Vec<String> {
+    let fonts =
+        FontCollection::from_font(Font::from_bytes(build_synthetic_ttf("Test", true)).unwrap());
+    let style = TextStyle {
+        font_size: 10.0,
+        ..TextStyle::default()
+    };
+    let options = LayoutOptions {
+        max_width: Some(max_width),
+        ..LayoutOptions::default()
+    };
+    let layout = TextLayout::compute(&fonts, text, style, options);
+    layout
+        .lines()
+        .iter()
+        .map(|l| text[l.byte_start..l.byte_end].to_string())
+        .collect()
+}
+
+#[cfg(feature = "layout")]
+#[test]
+fn lines_break_where_unicode_allows() {
+    // `中` is 10 wide, `A` 7, a space 3, other characters 5.
+    assert_eq!(lines_of("中中中", 20.0), ["中中", "中"]);
+    // Closing punctuation stays with the character before it, opening with the one after.
+    assert_eq!(lines_of("中中。中", 20.0), ["中", "中。", "中"]);
+    assert_eq!(lines_of("中（中", 16.0), ["中", "（中"]);
+    assert_eq!(lines_of("AA-AA", 20.0), ["AA-", "AA"]);
+    assert_eq!(lines_of("AA AA", 20.0), ["AA ", "AA"]);
+    assert_eq!(lines_of("AA\u{a0}AA", 32.0), ["AA\u{a0}AA"]);
+    // Too long for a line
+    assert_eq!(lines_of("AAAAA", 15.0), ["AA", "AA", "A"]);
+    // Not inside a character.
+    assert_eq!(lines_of("AAe\u{301}", 20.0), ["AA", "e\u{301}"]);
+}
+
+#[cfg(feature = "layout")]
+#[test]
+fn tabs_and_invisible_characters() {
+    let fonts =
+        FontCollection::from_font(Font::from_bytes(build_synthetic_ttf("Test", false)).unwrap());
+    let style = TextStyle {
+        font_size: 10.0,
+        ..TextStyle::default()
+    };
+    // A space is 3 wide, so tabs stop at 24, 48, ...
+    let x_of = |text: &str| -> Vec<f32> {
+        let layout = TextLayout::compute(&fonts, text, style, LayoutOptions::default());
+        layout.glyphs().iter().map(|g| g.x).collect()
+    };
+    assert_eq!(x_of("\tA\tA"), [0.0, 24.0, 31.0, 48.0]);
+    assert_eq!(x_of("\t\tA"), [0.0, 24.0, 48.0]);
+
+    let text = "A\u{200b}\u{7}\u{fe0f}\u{feff}A";
+    let layout = TextLayout::compute(&fonts, text, style, LayoutOptions::default());
+    assert_eq!(layout.glyphs().len(), 6);
+    assert_eq!(layout.glyphs()[5].x, 7.0);
+    for g in &layout.glyphs()[1..5] {
+        assert_eq!(g.advance, 0.0);
+        let font = fonts.get(g.font_id).unwrap();
+        assert!(font.rasterize_glyph(g.glyph_id, 10.0, 0.0).bitmap.is_empty());
+    }
+}

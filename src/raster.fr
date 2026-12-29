@@ -31,11 +31,27 @@ pub struct RasterizedGlyph {
     pub bitmap: Vec<u8>,
 }
 
+/// Most pixels of a glyph's bitmap.
+const MAX_PIXELS: u64 = 8192 * 8192;
+
+/// Width and height of the bitmap for a box, or zeros when it would be too large.
+fn bitmap_size(x: (i32, i32), y: (i32, i32)) -> (u32, u32) {
+    let width = (x.1 as i64 - x.0 as i64).max(0) as u64;
+    let height = (y.1 as i64 - y.0 as i64).max(0) as u64;
+    if width.saturating_mul(height) > MAX_PIXELS {
+        return (0, 0);
+    }
+    (width as u32, height as u32)
+}
+
 impl Font {
     /// Rasterizes `glyph` at `px_size` using exact analytic scanline area coverage.
     ///
     /// `subpixel_x` shifts the glyph horizontally by a fractional pixel in `[0.0, 1.0)` (useful for
     /// crisp 1/4-pixel subpixel positioning in high-density UI text).
+    ///
+    /// The bitmap is empty for a glyph of more than 8192 x 8192 pixels; draw such a size from
+    /// [`Font::glyph_outline`].
     ///
     /// # Examples
     ///
@@ -87,8 +103,7 @@ impl Font {
         let ymin = fy_min.floor() as i32;
         let xmax = fx_max.ceil() as i32;
         let ymax = fy_max.ceil() as i32;
-        let width = (xmax - xmin).max(0) as u32;
-        let height = (ymax - ymin).max(0) as u32;
+        let (width, height) = bitmap_size((xmin, xmax), (ymin, ymax));
 
         if width == 0 || height == 0 {
             return RasterizedGlyph {
@@ -127,7 +142,7 @@ impl Font {
     ///
     /// `spread` specifies the padding in pixels around the glyph where the signed distance ramps
     /// smoothly from `0` (outside by `>= spread`) through `128` (exact contour edge) to `255`
-    /// (inside by `>= spread`).
+    /// (inside by `>= spread`). The bitmap is empty above 8192 x 8192 pixels.
     ///
     /// # Examples
     ///
@@ -169,12 +184,11 @@ impl Font {
         let fx_max = outline.bounds.xmax * scale;
         let fy_max = outline.bounds.ymax * scale;
 
-        let xmin = fx_min.floor() as i32 - pad;
-        let ymin = fy_min.floor() as i32 - pad;
-        let xmax = fx_max.ceil() as i32 + pad;
-        let ymax = fy_max.ceil() as i32 + pad;
-        let width = (xmax - xmin).max(0) as u32;
-        let height = (ymax - ymin).max(0) as u32;
+        let xmin = (fx_min.floor() as i32).saturating_sub(pad);
+        let ymin = (fy_min.floor() as i32).saturating_sub(pad);
+        let xmax = (fx_max.ceil() as i32).saturating_add(pad);
+        let ymax = (fy_max.ceil() as i32).saturating_add(pad);
+        let (width, height) = bitmap_size((xmin, xmax), (ymin, ymax));
 
         if width == 0 || height == 0 {
             return RasterizedGlyph {

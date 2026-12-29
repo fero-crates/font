@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use unicode::{grapheme::grapheme_indices, linebreak::linebreaks};
+
 use crate::{
     error::FontResult,
     parser::{Font, GlyphId, LineMetrics},
@@ -118,10 +120,12 @@ pub enum TextAlign {
 pub enum WrapMode {
     /// Only break on explicit newline characters (`\n`).
     None,
-    /// Break at whitespace and CJK character boundaries; break long Latin words if needed.
+    /// Break where Unicode's rules allow (UAX #14): after spaces and hyphens, between Chinese and
+    /// Japanese characters, but not before closing punctuation. Words longer than a line are
+    /// broken anywhere.
     #[default]
     WordOrChar,
-    /// Break strictly at any character boundary.
+    /// Break anywhere, except inside a character made of several code points.
     Char,
 }
 
@@ -280,10 +284,26 @@ struct ShapedChar {
     byte_index: usize,
     byte_len: usize,
     advance: f32,
+    /// Whether a line may start here by the line breaking rules.
+    can_start_line: bool,
+    /// Whether this starts a user-perceived character (grapheme cluster).
+    starts_char: bool,
 }
+
+/// A glyph id that no font has: it draws nothing.
+const BLANK: GlyphId = GlyphId(u16::MAX);
+
+/// The width of a tab in spaces.
+const TAB_SPACES: f32 = 8.0;
 
 impl TextLayout {
     /// Computes line breaks, fallback glyph resolution, kerning, and alignment for `text`.
+    ///
+    /// Every code point gets one glyph, from left to right in the order of the text. There is no
+    /// shaping: ligatures and combined emoji are not formed, combining marks are not placed on
+    /// their letters, and Arabic, Hebrew and Indic text is not laid out correctly. Tabs lead to
+    /// the next multiple of eight spaces. Other control characters, joiners and similar invisible
+    /// characters take no space; their glyph id is one that no font has.
     ///
     /// # Examples
     ///
@@ -356,7 +376,8 @@ impl TextLayout {
             let raw_slice = &text[para_start..para_end];
             let trimmed_cr = raw_slice.strip_suffix('\r').unwrap_or(raw_slice);
             let shaped = shape_paragraph(fonts, trimmed_cr, para_start, style);
-            let wrapped = wrap_shaped_line(&shaped, options.max_width, options.wrap);
+            let tab = space_advance(fonts, style) * TAB_SPACES;
+            let wrapped = wrap_shaped_line(shaped, options.max_width, options.wrap, tab);
 
             for line_items in wrapped.iter() {
                 if let Some(mh) = options.max_height {
@@ -654,111 +675,188 @@ impl TextLayout {
     }
 }
 
+/// The advance of a space, letter spacing included.
+fn space_advance(fonts: &FontCollection, style: TextStyle) -> f32 {
+    let advance = match fonts.resolve_char(' ', style.font_id) {
+        Some((fid, gid)) if gid.0 != 0 => fonts
+            .get(fid)
+            .map_or(0.0, |f| f.advance_width(gid, style.font_size)),
+        _ => 0.0,
+    };
+    let advance = if advance > 0.0 {
+        advance
+    } else {
+        style.font_size * 0.25
+    };
+    (advance + style.letter_spacing).max(0.0)
+}
+
+/// Characters that are never seen and take no space: controls, joiners, variation selectors, marks
+/// for the direction of text.
+fn is_invisible(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch as u32,
+            0xAD | 0x34F
+                | 0x61C
+                | 0x115F
+                | 0x1160
+                | 0x17B4
+                | 0x17B5
+                | 0x180B..=0x180F
+                | 0x200B..=0x200F
+                | 0x202A..=0x202E
+                | 0x2060..=0x206F
+                | 0x3164
+                | 0xFE00..=0xFE0F
+                | 0xFEFF
+                | 0xFFA0
+                | 0xFFF0..=0xFFF8
+                | 0xE0000..=0xE0FFF
+        )
+}
+
 fn shape_paragraph(
     fonts: &FontCollection,
     para: &str,
     base_byte: usize,
     style: TextStyle,
 ) -> Vec<ShapedChar> {
-    let mut out = Vec::new();
+    let mut out: Vec<ShapedChar> = Vec::new();
     let mut prev: Option<(FontId, GlyphId)> = None;
+    let mut breaks = linebreaks(para).map(|(at, _)| at).peekable();
+    let mut chars = grapheme_indices(para).map(|(at, _)| at).peekable();
 
     for (rel_idx, ch) in para.char_indices() {
+        while breaks.peek().is_some_and(|at| *at < rel_idx) {
+            breaks.next();
+        }
+        while chars.peek().is_some_and(|at| *at < rel_idx) {
+            chars.next();
+        }
         let Some((fid, gid)) = fonts.resolve_char(ch, style.font_id) else {
             continue;
         };
         let font = fonts.get(fid).unwrap();
+        // (A tab gets its width when the line is known.)
+        let blank = if ch == '\t' || is_invisible(ch) {
+            Some(0.0)
+        } else if gid.0 == 0 && ch.is_whitespace() {
+            Some(match ch {
+                '\u{3000}' | '\u{2001}' | '\u{2003}' => style.font_size + style.letter_spacing,
+                _ => space_advance(fonts, style),
+            })
+        } else {
+            None
+        };
         let kern = match prev {
-            Some((pf, pg)) if pf == fid => font.horizontal_kern(pg, gid, style.font_size),
+            Some((pf, pg)) if pf == fid && blank.is_none() => {
+                font.horizontal_kern(pg, gid, style.font_size)
+            }
             _ => 0.0,
         };
         if let Some(last) = out.last_mut() {
-            let l: &mut ShapedChar = last;
-            l.advance += kern;
+            last.advance += kern;
         }
-        let adv = font.advance_width(gid, style.font_size) + style.letter_spacing;
+        let advance = blank
+            .unwrap_or_else(|| font.advance_width(gid, style.font_size) + style.letter_spacing);
         out.push(ShapedChar {
             font_id: fid,
-            glyph_id: gid,
+            glyph_id: if blank.is_some() { BLANK } else { gid },
             ch,
             byte_index: base_byte + rel_idx,
             byte_len: ch.len_utf8(),
-            advance: adv.max(0.0),
+            advance: advance.max(0.0),
+            can_start_line: breaks.peek() == Some(&rel_idx),
+            starts_char: chars.peek() == Some(&rel_idx),
         });
-        prev = Some((fid, gid));
+        prev = if blank.is_none() {
+            Some((fid, gid))
+        } else {
+            None
+        };
     }
     out
 }
 
-fn is_cjk_breakable(ch: char) -> bool {
-    let c = ch as u32;
-    (0x3000..=0x30ff).contains(&c)
-        || (0x3400..=0x4dbf).contains(&c)
-        || (0x4e00..=0x9fff).contains(&c)
-        || (0xac00..=0xd7af).contains(&c)
-        || (0xf900..=0xfaff).contains(&c)
-        || (0xff00..=0xffef).contains(&c)
-        || (0x20000..=0x2fa1f).contains(&c)
+/// The distance from `x` to the next tab stop.
+fn tab_advance(x: f32, tab: f32) -> f32 {
+    if tab <= 0.0 {
+        return 0.0;
+    }
+    // (A stop that is only a rounding error away is not the next one.)
+    ((x / tab + 0.001).floor() + 1.0) * tab - x
 }
 
 fn wrap_shaped_line(
-    shaped: &[ShapedChar],
+    mut shaped: Vec<ShapedChar>,
     max_width: Option<f32>,
     mode: WrapMode,
+    tab: f32,
 ) -> Vec<Vec<ShapedChar>> {
-    if shaped.is_empty() {
-        return vec![Vec::new()];
-    }
-    let Some(limit) = max_width else {
-        return vec![shaped.to_vec()];
+    let limit = match max_width {
+        Some(limit) if mode != WrapMode::None && limit > 0.0 => limit,
+        _ => {
+            let mut x = 0.0;
+            for sc in shaped.iter_mut() {
+                if sc.ch == '\t' {
+                    sc.advance = tab_advance(x, tab);
+                }
+                x += sc.advance;
+            }
+            return vec![shaped];
+        }
     };
-    if mode == WrapMode::None || limit <= 0.0 {
-        return vec![shaped.to_vec()];
-    }
 
     let mut lines: Vec<Vec<ShapedChar>> = Vec::new();
     let mut cur: Vec<ShapedChar> = Vec::new();
     let mut cur_w = 0.0f32;
-    let mut last_break_idx: Option<usize> = None;
+    // Where the last character starts that may start a line.
+    let mut last_break = 0usize;
+    // Where the last character starts, whatever the rules say.
+    let mut last_char = 0usize;
 
-    for &sc in shaped.iter() {
-        let is_ws = sc.ch.is_whitespace();
-        let next_w = cur_w + sc.advance;
+    for mut sc in shaped {
+        if sc.ch == '\t' {
+            sc.advance = tab_advance(cur_w, tab);
+        }
+        let can_start = match mode {
+            WrapMode::Char => sc.starts_char,
+            _ => sc.can_start_line,
+        };
+        if can_start {
+            last_break = cur.len();
+        }
+        if sc.starts_char {
+            last_char = cur.len();
+        }
 
-        if !cur.is_empty() && !is_ws && next_w > limit + 0.001 {
-            if mode == WrapMode::WordOrChar {
-                if let Some(brk) = last_break_idx {
-                    if brk > 0 && brk <= cur.len() {
-                        let tail: Vec<ShapedChar> = cur.drain(brk..).collect();
-                        lines.push(std::mem::take(&mut cur));
-                        cur = tail;
-                        cur_w = cur.iter().map(|g| g.advance).sum();
-                        last_break_idx = None;
-                        if cur_w + sc.advance <= limit + 0.001 {
-                            cur.push(sc);
-                            cur_w += sc.advance;
-                            if is_cjk_breakable(sc.ch) {
-                                last_break_idx = Some(cur.len());
-                            }
-                            continue;
-                        }
-                    }
-                }
+        // Spaces may hang over the edge.
+        if cur_w + sc.advance > limit + 0.001 && !sc.ch.is_whitespace() {
+            if last_break > 0 {
+                cur_w = start_line(&mut lines, &mut cur, last_break);
+                last_char -= last_break;
+                last_break = 0;
             }
-            lines.push(std::mem::take(&mut cur));
-            cur_w = 0.0;
-            last_break_idx = None;
+            // A word longer than the line
+            if last_char > 0 && cur_w + sc.advance > limit + 0.001 {
+                cur_w = start_line(&mut lines, &mut cur, last_char);
+                last_char = 0;
+            }
         }
-
-        cur.push(sc);
         cur_w += sc.advance;
-        if mode == WrapMode::Char || is_ws || is_cjk_breakable(sc.ch) {
-            last_break_idx = Some(cur.len());
-        }
+        cur.push(sc);
     }
 
     if !cur.is_empty() || lines.is_empty() {
         lines.push(cur);
     }
     lines
+}
+
+/// Moves what comes after `at` to a new line, and returns its width.
+fn start_line(lines: &mut Vec<Vec<ShapedChar>>, cur: &mut Vec<ShapedChar>, at: usize) -> f32 {
+    let tail = cur.split_off(at);
+    lines.push(std::mem::replace(cur, tail));
+    cur.iter().map(|g| g.advance).sum()
 }

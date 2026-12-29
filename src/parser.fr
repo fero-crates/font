@@ -106,7 +106,7 @@ fn finish_font(common: FontCommon, cff_slice: Option<TableSlice>) -> FontResult<
     let cff = if has_glyf {
         None
     } else if let Some(slice) = cff_slice {
-        Some(parse_cff_table(&common.data, slice)?)
+        Some(parse_cff_table(&common.data, slice, common.units_per_em)?)
     } else {
         return Err(FontError::UnsupportedFormat(
             "font has neither TrueType glyf/loca nor OpenType CFF outlines".to_string(),
@@ -410,9 +410,13 @@ impl Font {
             return Err(FontError::InvalidFormat("truncated head table".to_string()));
         }
         let units_per_em = read_u16_be(&data, head.offset + 18)?;
-        if units_per_em == 0 {
+        // A small number would make glyphs of enormous size.
+        if units_per_em < 16 || units_per_em > 16384 {
             return Err(FontError::InvalidFormat(
-                "head.unitsPerEm must be non-zero".to_string(),
+                format!(
+                "head.unitsPerEm must be in 16..=16384, not {}",
+                units_per_em
+            ),
             ));
         }
         let xmin = read_i16_be(&data, head.offset + 36)? as f32;
@@ -616,14 +620,21 @@ impl Font {
 
     /// Raw left side bearing in font design units.
     pub fn left_side_bearing_units(&self, glyph: GlyphId) -> i16 {
-        let gid = glyph.0 as usize;
+        self.stored_lsb(glyph.0).unwrap_or(0)
+    }
+
+    fn stored_lsb(&self, gid: u16) -> Option<i16> {
+        let gid = gid as usize;
         let nh = self.num_hmetrics as usize;
-        if gid < nh {
-            read_i16_be(&self.data, self.hmtx.offset + gid * 4 + 2).unwrap_or(0)
+        let at = if gid < nh {
+            gid * 4 + 2
         } else {
-            let extra = gid - nh;
-            read_i16_be(&self.data, self.hmtx.offset + nh * 4 + extra * 2).unwrap_or(0)
+            nh * 4 + (gid - nh) * 2
+        };
+        if at + 2 > self.hmtx.length {
+            return None;
         }
+        read_i16_be(&self.data, self.hmtx.offset + at).ok()
     }
 
     /// Horizontal kerning adjustment between `left` and `right` in pixels at `px_size`.
@@ -641,15 +652,17 @@ impl Font {
             return Outline::empty();
         }
         if let (Some(loca), Some(glyf)) = (self.loca, self.glyf) {
-            let mut out = Outline::empty();
-            self.extract_glyf_outline(
-                glyph.0,
+            let mut reader = GlyfReader {
+                font: self,
                 loca,
                 glyf,
-                [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                0,
-                &mut out,
-            );
+                components: MAX_COMPONENTS,
+                points: MAX_POINTS,
+            };
+            // `None`: a broken glyph, or one that asks for more than the limits allow.
+            let glyph = reader.read(glyph.0, 0).unwrap_or_default();
+            let mut out = Outline::empty();
+            emit_contours(&glyph, &mut out);
             out.recompute_bounds();
             return out;
         }
@@ -687,75 +700,105 @@ impl Font {
         }
         Some((glyf.offset + start, glyf.offset + end))
     }
+}
 
-    fn extract_glyf_outline(
-        &self,
-        gid: u16,
-        loca: TableSlice,
-        glyf: TableSlice,
-        xform: [f32; 6],
-        depth: u32,
-        out: &mut Outline,
-    ) {
+/// Most components of one composite glyph, nested ones included.
+const MAX_COMPONENTS: u32 = 4096;
+
+/// Most points of one glyph (a simple one has 65,535 at most).
+const MAX_POINTS: usize = 131_072;
+
+#[derive(Copy, Clone)]
+struct GlyfPoint {
+    x: f32,
+    y: f32,
+    on_curve: bool,
+    ends_contour: bool,
+}
+
+#[derive(Clone, Default)]
+struct GlyfPoints {
+    points: Vec<GlyfPoint>,
+    /// Where the pen starts: the points are placed relative to it.
+    origin_x: f32,
+}
+
+/// Reads one glyph of a `glyf` table with all its components.
+struct GlyfReader<'a> {
+    font: &'a Font,
+    loca: TableSlice,
+    glyf: TableSlice,
+    components: u32,
+    points: usize,
+}
+
+impl<'a> GlyfReader<'a> {
+    fn read(&mut self, gid: u16, depth: u32) -> Option<GlyfPoints> {
         if depth > 8 {
-            return;
+            return None;
         }
-        let Some((start, end)) = self.glyf_range(gid, loca, glyf) else {
-            return;
+        let Some((start, end)) = self.font.glyf_range(gid, self.loca, self.glyf) else {
+            return Some(GlyfPoints::default());
         };
         if end - start < 10 {
-            return;
+            return Some(GlyfPoints::default());
         }
-        let Ok(num_contours) = read_i16_be(&self.data, start) else {
-            return;
+        let font = self.font;
+        let data = &font.data;
+        let num_contours = read_i16_be(data, start).ok()?;
+        // Rasterisers put the box of the header at the left side bearing.
+        let xmin = read_i16_be(data, start + 2).ok()? as f32;
+        let origin_x = self
+            .font
+            .stored_lsb(gid)
+            .map_or(0.0, |lsb| xmin - lsb as f32);
+        let mut out = GlyfPoints {
+            points: Vec::new(),
+            origin_x,
         };
         if num_contours > 0 {
-            extract_simple_glyf(&self.data, start, end, num_contours as usize, xform, out);
+            read_simple_glyf(data, start, end, num_contours as usize, &mut out.points);
+            self.points = self.points.checked_sub(out.points.len())?;
         } else if num_contours < 0 {
-            self.extract_compound_glyf(start + 10, end, loca, glyf, xform, depth, out);
+            self.read_components(start + 10, end, depth, &mut out)?;
         }
+        Some(out)
     }
 
-    fn extract_compound_glyf(
-        &self,
+    fn read_components(
+        &mut self,
         mut pos: usize,
         end: usize,
-        loca: TableSlice,
-        glyf: TableSlice,
-        parent: [f32; 6],
         depth: u32,
-        out: &mut Outline,
-    ) {
+        out: &mut GlyfPoints,
+    ) -> Option<()> {
+        let font = self.font;
+        let data = &font.data;
         while pos + 4 <= end {
-            let Ok(flags) = read_u16_be(&self.data, pos) else {
-                break;
-            };
-            let Ok(comp_gid) = read_u16_be(&self.data, pos + 2) else {
-                break;
-            };
+            self.components = self.components.checked_sub(1)?;
+            let flags = read_u16_be(data, pos).ok()?;
+            let comp_gid = read_u16_be(data, pos + 2).ok()?;
             pos += 4;
 
             let args_words = (flags & 0x0001) != 0;
             let args_xy = (flags & 0x0002) != 0;
-            let (arg1, arg2) = if args_words {
-                if pos + 4 > end {
-                    break;
-                }
-                let a = read_i16_be(&self.data, pos).unwrap_or(0) as f32;
-                let b = read_i16_be(&self.data, pos + 2).unwrap_or(0) as f32;
-                pos += 4;
-                (a, b)
-            } else {
-                if pos + 2 > end {
-                    break;
-                }
-                let a = self.data[pos] as i8 as f32;
-                let b = self.data[pos + 1] as i8 as f32;
-                pos += 2;
-                (a, b)
+            if pos + (if args_words { 4 } else { 2 }) > end {
+                break;
+            }
+            // Offsets are signed, point numbers are not.
+            let (arg1, arg2) = match (args_words, args_xy) {
+                (true, true) => (
+                    read_i16_be(data, pos).unwrap_or(0) as i32,
+                    read_i16_be(data, pos + 2).unwrap_or(0) as i32,
+                ),
+                (true, false) => (
+                    read_u16_be(data, pos).unwrap_or(0) as i32,
+                    read_u16_be(data, pos + 2).unwrap_or(0) as i32,
+                ),
+                (false, true) => (data[pos] as i8 as i32, data[pos + 1] as i8 as i32),
+                (false, false) => (data[pos] as i32, data[pos + 1] as i32),
             };
-
-            let (dx, dy) = if args_xy { (arg1, arg2) } else { (0.0, 0.0) };
+            pos += if args_words { 4 } else { 2 };
 
             let mut a = 1.0f32;
             let mut b = 0.0f32;
@@ -766,7 +809,7 @@ impl Font {
                 if pos + 2 > end {
                     break;
                 }
-                let s = read_f2dot14(&self.data, pos);
+                let s = read_f2dot14(data, pos);
                 pos += 2;
                 a = s;
                 d = s;
@@ -775,54 +818,80 @@ impl Font {
                 if pos + 4 > end {
                     break;
                 }
-                a = read_f2dot14(&self.data, pos);
-                d = read_f2dot14(&self.data, pos + 2);
+                a = read_f2dot14(data, pos);
+                d = read_f2dot14(data, pos + 2);
                 pos += 4;
             } else if (flags & 0x0080) != 0 {
                 // WE_HAVE_A_TWO_BY_TWO
                 if pos + 8 > end {
                     break;
                 }
-                a = read_f2dot14(&self.data, pos);
-                b = read_f2dot14(&self.data, pos + 2);
-                c = read_f2dot14(&self.data, pos + 4);
-                d = read_f2dot14(&self.data, pos + 6);
+                a = read_f2dot14(data, pos);
+                b = read_f2dot14(data, pos + 2);
+                c = read_f2dot14(data, pos + 4);
+                d = read_f2dot14(data, pos + 6);
                 pos += 8;
             }
 
-            let combined = mul_affine(parent, [a, b, c, d, dx, dy]);
-            self.extract_glyf_outline(comp_gid, loca, glyf, combined, depth + 1, out);
+            let part = self.read(comp_gid, depth + 1)?;
+            let xform = [a, b, c, d, 0.0, 0.0];
+            let (dx, dy) = if args_xy {
+                (arg1 as f32, arg2 as f32)
+            } else {
+                // Point arg2 of the component goes onto point arg1 of what is there already.
+                match (
+                    out.points.get(arg1 as usize),
+                    part.points.get(arg2 as usize),
+                ) {
+                    (Some(to), Some(from)) => {
+                        let (x, y) = apply_affine(xform, from.x, from.y);
+                        (to.x - x, to.y - y)
+                    }
+                    _ => (0.0, 0.0),
+                }
+            };
+            for p in part.points.iter() {
+                let (x, y) = apply_affine(xform, p.x, p.y);
+                out.points.push(GlyfPoint {
+                    x: x + dx,
+                    y: y + dy,
+                    ..*p
+                });
+            }
+            if (flags & 0x0200) != 0 {
+                // USE_MY_METRICS
+                out.origin_x = part.origin_x;
+            }
 
             if (flags & 0x0020) == 0 {
                 // MORE_COMPONENTS not set
                 break;
             }
         }
+        Some(())
     }
 }
 
-fn mul_affine(p: [f32; 6], c: [f32; 6]) -> [f32; 6] {
-    [
-        p[0] * c[0] + p[2] * c[1],
-        p[1] * c[0] + p[3] * c[1],
-        p[0] * c[2] + p[2] * c[3],
-        p[1] * c[2] + p[3] * c[3],
-        p[0] * c[4] + p[2] * c[5] + p[4],
-        p[1] * c[4] + p[3] * c[5] + p[5],
-    ]
+fn emit_contours(glyph: &GlyfPoints, out: &mut Outline) {
+    let mut start = 0;
+    for (i, p) in glyph.points.iter().enumerate() {
+        if p.ends_contour {
+            emit_ttf_contour(&glyph.points[start..=i], glyph.origin_x, out);
+            start = i + 1;
+        }
+    }
 }
 
-fn apply_affine(m: [f32; 6], x: f32, y: f32) -> (f32, f32) {
+pub(crate) fn apply_affine(m: [f32; 6], x: f32, y: f32) -> (f32, f32) {
     (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
 }
 
-fn extract_simple_glyf(
+fn read_simple_glyf(
     data: &[u8],
     start: usize,
     end: usize,
     num_contours: usize,
-    xform: [f32; 6],
-    out: &mut Outline,
+    out: &mut Vec<GlyfPoint>,
 ) {
     let mut pos = start + 10;
     if pos + num_contours * 2 + 2 > end {
@@ -912,28 +981,26 @@ fn extract_simple_glyf(
         if c_end >= num_pts || c_end < c_start {
             break;
         }
-        emit_ttf_contour(&flags, &xs, &ys, c_start, c_end, xform, out);
+        for i in c_start..=c_end {
+            out.push(GlyfPoint {
+                x: xs[i],
+                y: ys[i],
+                on_curve: (flags[i] & 0x01) != 0,
+                ends_contour: i == c_end,
+            });
+        }
         c_start = c_end + 1;
     }
 }
 
-fn emit_ttf_contour(
-    flags: &[u8],
-    xs: &[f32],
-    ys: &[f32],
-    c_start: usize,
-    c_end: usize,
-    xform: [f32; 6],
-    out: &mut Outline,
-) {
-    let count = c_end - c_start + 1;
+fn emit_ttf_contour(points: &[GlyfPoint], origin_x: f32, out: &mut Outline) {
+    let count = points.len();
     if count < 2 {
         return;
     }
     let pt = |i: usize| -> (f32, f32, bool) {
-        let idx = c_start + (i % count);
-        let (tx, ty) = apply_affine(xform, xs[idx], ys[idx]);
-        (tx, ty, (flags[idx] & 0x01) != 0)
+        let p = &points[i % count];
+        (p.x - origin_x, p.y, p.on_curve)
     };
 
     let (x0, y0, on0) = pt(0);
