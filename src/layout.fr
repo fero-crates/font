@@ -353,7 +353,7 @@ impl TextLayout {
         };
         let line_height = style
             .line_height
-            .unwrap_or(natural_lh * options.line_height_multiplier.max(0.5));
+            .unwrap_or_else(|| natural_lh * options.line_height_multiplier.max(0.5));
         let ascent = if lm.ascent > 0.0 {
             lm.ascent
         } else {
